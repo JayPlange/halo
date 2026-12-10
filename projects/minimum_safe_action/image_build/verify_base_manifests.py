@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -84,6 +85,58 @@ class ManifestVerificationError(RuntimeError):
     """Raised when registry metadata cannot prove the expected immutable manifests."""
 
 
+class RegistryRequestFailure(ManifestVerificationError):
+    """A safe, stage-aware summary of a failed registry request."""
+
+    def __init__(
+        self,
+        stage: str,
+        *,
+        status: int | None = None,
+        location_present: bool | None = None,
+        redirect_destination: dict | None = None,
+        error_type: str | None = None,
+    ) -> None:
+        self.stage = stage
+        self.status = status
+        self.location_present = location_present
+        self.redirect_destination = redirect_destination
+        self.error_type = error_type
+
+        if status is not None and 300 <= status < 400:
+            parts = [f"{error_type or 'HTTPError'}: registry redirect rejected during {stage} (HTTP {status})"]
+        else:
+            parts = [f"{error_type or 'HTTPError'} during {stage}"]
+            if status is not None:
+                parts.append(f"HTTP {status}")
+        if location_present:
+            parts.append("Location present")
+            if redirect_destination is not None:
+                safe_fields = []
+                if redirect_destination.get("scheme") is not None:
+                    safe_fields.append(f"scheme={redirect_destination['scheme']}")
+                if redirect_destination.get("hostname") is not None:
+                    safe_fields.append(f"hostname={redirect_destination['hostname']}")
+                if type(redirect_destination.get("path_present")) is bool:
+                    safe_fields.append(f"path_present={str(redirect_destination['path_present']).lower()}")
+                parts.append(
+                    "redirect destination (" + ", ".join(safe_fields) + ")"
+                    if safe_fields
+                    else "redirect destination unavailable; raw value suppressed"
+                )
+            else:
+                parts.append("redirect destination could not be safely parsed")
+        super().__init__(": ".join(parts))
+
+    def as_record(self) -> dict:
+        return {
+            "stage": self.stage,
+            "http_status": self.status,
+            "location_present": self.location_present,
+            "redirect_destination": self.redirect_destination,
+        }
+
+
 VERIFICATION_SCHEMA_VERSION = "msa.base-image-verification/1.2"
 
 
@@ -103,6 +156,60 @@ def _header_values(headers, name: str) -> list[str]:
             if isinstance(key, str) and key.lower() == name.lower()
         ]
     return list(values)
+
+
+def _validated_redirect_hostname(hostname: str | None) -> str | None:
+    if not isinstance(hostname, str) or not hostname or any(ord(char) < 0x21 or ord(char) == 0x7F for char in hostname):
+        return None
+    if "%" in hostname:
+        return None
+    try:
+        return ipaddress.ip_address(hostname).compressed
+    except ValueError:
+        pass
+    try:
+        ascii_hostname = hostname.encode("idna").decode("ascii").lower().removesuffix(".")
+    except UnicodeError:
+        return None
+    if not ascii_hostname or len(ascii_hostname) > 253:
+        return None
+    labels = ascii_hostname.split(".")
+    if any(
+        not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+        for label in labels
+    ):
+        return None
+    return ascii_hostname
+
+
+def _safe_redirect_destination(headers, request_url: str) -> tuple[bool, dict | None]:
+    if headers is None:
+        return False, None
+    values = _header_values(headers, "Location")
+    if not values:
+        return False, None
+    if len(values) != 1 or not isinstance(values[0], str):
+        return True, None
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in values[0]):
+        return True, None
+    try:
+        parsed = urllib.parse.urlsplit(urllib.parse.urljoin(request_url, values[0]))
+        scheme = parsed.scheme.lower()
+        if scheme not in {"http", "https"}:
+            return True, None
+        port = parsed.port
+        if port is not None and not 1 <= port <= 65535:
+            return True, None
+        hostname = _validated_redirect_hostname(parsed.hostname)
+        if hostname is None:
+            return True, None
+        return True, {
+            "scheme": scheme,
+            "hostname": hostname,
+            "path_present": bool(parsed.path),
+        }
+    except (TypeError, ValueError):
+        return True, None
 
 
 def _digest_evidence(
@@ -253,22 +360,44 @@ def _fetch_bytes(
     url: str,
     headers: dict[str, str],
     *,
+    stage: str = "manifest_request",
     expected_media_types: set[str] | None = None,
 ) -> tuple[bytes, str, list[str], str]:
     request = urllib.request.Request(url, headers={"User-Agent": "MSA-readonly-manifest-verifier/1.0", **headers})
     try:
         response = _open_response(request, timeout=20)
     except urllib.error.HTTPError as error:
+        location_present, destination = _safe_redirect_destination(error.headers, url)
+        status = error.code
         error.close()
-        raise
+        raise RegistryRequestFailure(
+            stage,
+            status=status,
+            location_present=location_present,
+            redirect_destination=destination,
+        ) from None
+    except Exception as error:
+        raise RegistryRequestFailure(stage, error_type=type(error).__name__) from None
     with response:
         status = getattr(response, "status", None)
         if status is None and hasattr(response, "getcode"):
             status = response.getcode()
         if isinstance(status, int) and 300 <= status < 400:
-            raise ManifestVerificationError(f"registry redirect rejected (HTTP {status})")
+            location_present, destination = _safe_redirect_destination(response.headers, url)
+            raise RegistryRequestFailure(
+                stage,
+                status=status,
+                location_present=location_present,
+                redirect_destination=destination,
+            )
         if status != 200:
-            raise ManifestVerificationError(f"registry returned HTTP {status}")
+            location_present, destination = _safe_redirect_destination(response.headers, url)
+            raise RegistryRequestFailure(
+                stage,
+                status=status if isinstance(status, int) else None,
+                location_present=location_present,
+                redirect_destination=destination,
+            )
 
         final_url = response.geturl() if hasattr(response, "geturl") else url
         original = urllib.parse.urlsplit(url)
@@ -298,9 +427,15 @@ def _fetch_json(
     url: str,
     headers: dict[str, str],
     *,
+    stage: str = "manifest_request",
     expected_media_types: set[str] | None = None,
 ):
-    body, media, digest, _ = _fetch_bytes(url, headers, expected_media_types=expected_media_types)
+    body, media, digest, _ = _fetch_bytes(
+        url,
+        headers,
+        stage=stage,
+        expected_media_types=expected_media_types,
+    )
     return _parse_json_object(body, "registry response"), media, digest, body
 
 
@@ -347,6 +482,7 @@ def _verify_config_blob(
     body, response_media, response_digest, response_status = _fetch_bytes(
         request_url,
         authorization,
+        stage="image_config_request",
         expected_media_types=CONFIG_TYPES | {"application/octet-stream"},
     )
     if response_media not in {descriptor_media, "application/octet-stream"}:
@@ -378,6 +514,7 @@ def _resolve_one(reference: dict) -> dict:
     token_body, _, _, _ = _fetch_json(
         reference["token_url"],
         {"Accept": "application/json"},
+        stage="token_request",
         expected_media_types={"application/json"},
     )
     token = token_body.get("token") or token_body.get("access_token")
@@ -393,6 +530,7 @@ def _resolve_one(reference: dict) -> dict:
     tag_document, tag_media, tag_digest_headers, tag_raw = _fetch_json(
         tag_request,
         auth,
+        stage="manifest_request",
         expected_media_types=INDEX_TYPES | MANIFEST_TYPES,
     )
     if tag_media != tag_document.get("mediaType"):
@@ -425,6 +563,7 @@ def _resolve_one(reference: dict) -> dict:
         digest_document, digest_media, digest_headers, digest_raw = _fetch_json(
             digest_request,
             auth,
+            stage="manifest_request",
             expected_media_types={tag_media},
         )
         if digest_media != tag_media or digest_document.get("mediaType") != tag_media:
@@ -508,6 +647,7 @@ def _resolve_one(reference: dict) -> dict:
     child, child_response_media, child_header_values, child_raw = _fetch_json(
         registry_root + child_digest,
         auth,
+        stage="manifest_request",
         expected_media_types={child_media},
     )
     child_digest_evidence = _digest_evidence(
@@ -580,6 +720,31 @@ def _render_report(results: list[dict], timestamp: str) -> str:
         )
         q = chr(96)
         lines.append(f"- Resolution kind: {q}{result.get('resolution_kind', 'unverified')}{q}")
+        request_failure = result.get("request_failure")
+        if request_failure:
+            lines.append(f"- Failed request stage: `{request_failure['stage']}`")
+            if request_failure["http_status"] is not None:
+                lines.append(f"- Failed request HTTP status: `{request_failure['http_status']}`")
+            if request_failure["location_present"] is not None:
+                lines.append(
+                    "- Redirect Location header: "
+                    + ("present" if request_failure["location_present"] else "absent")
+                )
+            destination = request_failure["redirect_destination"]
+            if destination is not None:
+                safe_fields = []
+                if destination.get("scheme") is not None:
+                    safe_fields.append(f"scheme {destination['scheme']}")
+                if destination.get("hostname") is not None:
+                    safe_fields.append(f"hostname {destination['hostname']}")
+                if type(destination.get("path_present")) is bool:
+                    safe_fields.append(f"path present {str(destination['path_present']).lower()}")
+                if safe_fields:
+                    lines.append("- Sanitized redirect destination: " + ", ".join(safe_fields) + ".")
+                else:
+                    lines.append("- Sanitized redirect destination unavailable; raw value suppressed.")
+            elif request_failure["location_present"]:
+                lines.append("- Sanitized redirect destination: unavailable; raw value suppressed.")
         tag_response = result.get("tag_response")
         if tag_response:
             lines.append(
@@ -683,6 +848,15 @@ def verify_references(
         try:
             results.append(_resolve_one(reference))
         except Exception as exc:
+            if isinstance(exc, RegistryRequestFailure):
+                failure_record = exc.as_record()
+                error_message = str(exc)
+            elif isinstance(exc, ManifestVerificationError):
+                failure_record = None
+                error_message = str(exc)
+            else:
+                failure_record = None
+                error_message = f"Unexpected {type(exc).__name__}; details suppressed"
             results.append(
                 {
                     "name": reference["name"],
@@ -693,7 +867,8 @@ def verify_references(
                     "canonical_reference": reference["canonical_reference"],
                     "tag_manifest_request": f"https://{reference['registry']}/v2/{reference['repository']}/manifests/{reference['tag']}",
                     "status": "FAILED",
-                    "error": f"{type(exc).__name__}: {exc}"[:500],
+                    "error": error_message[:500],
+                    "request_failure": failure_record,
                 }
             )
     report = _render_report(results, timestamp or datetime.now(UTC).isoformat())

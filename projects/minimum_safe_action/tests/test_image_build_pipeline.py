@@ -5,11 +5,13 @@ import base64
 import hashlib
 import io
 import json
+import logging
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -2072,10 +2074,174 @@ class ImageBuildPipelineTests(unittest.TestCase):
         error = HTTPError("https://public.ecr.aws/error", 503, "Unavailable", {}, body)
         with (
             patch.object(verify_base_manifests, "_open_response", side_effect=error),
-            self.assertRaises(HTTPError),
+            self.assertRaises(verify_base_manifests.RegistryRequestFailure) as raised,
         ):
             verify_base_manifests._fetch_json("https://public.ecr.aws/error", {})
         self.assertTrue(body.closed)
+        self.assertEqual(raised.exception.stage, "manifest_request")
+        self.assertEqual(raised.exception.status, 503)
+
+    def test_token_request_redirect_is_stage_aware_and_sanitized(self):
+        reference = verify_base_manifests.IMAGE_REFERENCES[0]
+        token_url = reference["token_url"]
+        raw_location = (
+            "https://userinfo:password@redirect.example/ecr/token"
+            "?X-Amz-Credential=credential-secret&X-Amz-Signature=signature-secret#fragment-secret"
+        )
+        request_urls = []
+        error_body = io.BytesIO(b"redirect response body must not be logged")
+
+        def fake_open(request, timeout):
+            request_urls.append(request.full_url)
+            raise HTTPError(
+                request.full_url,
+                307,
+                "Temporary Redirect",
+                {"Location": raw_location},
+                error_body,
+            )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            verification_output = root / "verification.json"
+            github_output = root / "GITHUB_OUTPUT"
+            with (
+                patch.object(verify_base_manifests, "IMAGE_REFERENCES", (reference,)),
+                _use_synthetic_transport(fake_open),
+            ):
+                report, success = verify_base_manifests.verify_references(
+                    timestamp="synthetic",
+                    verification_output=verification_output,
+                    github_output=github_output,
+                    run_id=WORKFLOW_RUN_ID,
+                    run_attempt=WORKFLOW_RUN_ATTEMPT,
+                )
+
+        self.assertFalse(success)
+        self.assertEqual(request_urls, [token_url])
+        self.assertTrue(error_body.closed)
+        self.assertIn("Failed request stage: `token_request`", report)
+        self.assertIn("Failed request HTTP status: `307`", report)
+        self.assertIn("Redirect Location header: present", report)
+        self.assertIn("scheme https", report)
+        self.assertIn("hostname redirect.example", report)
+        self.assertIn("path present true", report)
+        self.assertNotIn("/ecr/token", report)
+        for secret in (raw_location, "userinfo", "password", "credential-secret", "signature-secret", "fragment-secret"):
+            self.assertNotIn(secret, report)
+        self.assertNotIn("redirect response body", report)
+        self.assertFalse(verification_output.exists())
+        self.assertFalse(github_output.exists())
+
+    def test_manifest_redirect_paths_never_disclose_untrusted_content(self):
+        reference = verify_base_manifests.IMAGE_REFERENCES[0]
+        token = "synthetic-bearer-never-log"
+        manifest_url = (
+            f"https://{reference['registry']}/v2/{reference['repository']}/manifests/{reference['tag']}"
+        )
+        hostile_locations = (
+            (
+                f"https://manifest-user:{token}@redirect.example/{token}"
+                "?X-Amz-Signature=query-secret#fragment-secret",
+                (token, "manifest-user", "query-secret", "fragment-secret"),
+            ),
+            (
+                "https://redirect.example/%73ecret%2Fencoded-secret?credential=query-secret",
+                ("%73ecret%2Fencoded-secret", "encoded-secret", "query-secret"),
+            ),
+            ("https://redirect.example/path`markdown-secret`", ("`markdown-secret`", "markdown-secret")),
+            (
+                "https://redirect.example/path\nnewline-secret\rreturn-secret\x01control-secret",
+                ("newline-secret", "return-secret", "control-secret"),
+            ),
+            (
+                "https://user-info:password-secret@redirect.example/safe"
+                "?query-secret=value#fragment-secret",
+                ("user-info", "password-secret", "query-secret", "fragment-secret"),
+            ),
+        )
+
+        for case_index, (raw_location, secrets) in enumerate(hostile_locations):
+            with self.subTest(case=case_index):
+                token_response, _ = _json_response(
+                    {"token": token},
+                    "application/json",
+                    url=reference["token_url"],
+                )
+                request_urls = []
+                authorization_values = []
+                error_body = io.BytesIO(b"manifest redirect body must not be logged")
+
+                def fake_open(request, timeout):
+                    request_urls.append(request.full_url)
+                    authorization_values.append(request.get_header("Authorization"))
+                    if request.full_url == reference["token_url"]:
+                        return token_response
+                    raise HTTPError(
+                        request.full_url,
+                        307,
+                        "Temporary Redirect",
+                        {"Location": raw_location},
+                        error_body,
+                    )
+
+                with tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    verification_output = root / "verification.json"
+                    github_output = root / "GITHUB_OUTPUT"
+                    report_path = root / "report.md"
+                    summary_path = root / "GITHUB_STEP_SUMMARY"
+                    stdout = io.StringIO()
+                    stderr = io.StringIO()
+                    argv = [
+                        "verify_base_manifests.py",
+                        "--report",
+                        str(report_path),
+                        "--verification-output",
+                        str(verification_output),
+                        "--github-output",
+                        str(github_output),
+                        "--run-id",
+                        WORKFLOW_RUN_ID,
+                        "--run-attempt",
+                        WORKFLOW_RUN_ATTEMPT,
+                    ]
+                    with (
+                        patch.object(verify_base_manifests, "IMAGE_REFERENCES", (reference,)),
+                        _use_synthetic_transport(fake_open),
+                        patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary_path)}),
+                        patch.object(sys, "argv", argv),
+                        redirect_stdout(stdout),
+                        redirect_stderr(stderr),
+                        self.assertNoLogs(level=logging.DEBUG),
+                    ):
+                        exit_code = verify_base_manifests.main()
+
+                    self.assertEqual(exit_code, 1)
+                    report = report_path.read_text(encoding="utf-8")
+                    summary = summary_path.read_text(encoding="utf-8")
+                    output_text = stdout.getvalue() + stderr.getvalue()
+                    all_diagnostics = report + summary + output_text
+
+                    self.assertEqual(request_urls, [reference["token_url"], manifest_url])
+                    self.assertEqual(authorization_values, [None, f"Bearer {token}"])
+                    self.assertTrue(error_body.closed)
+                    self.assertIn("Failed request stage: `manifest_request`", report)
+                    self.assertIn("Failed request HTTP status: `307`", report)
+                    self.assertIn("Redirect Location header: present", report)
+                    if case_index == 3:
+                        self.assertIn("Sanitized redirect destination: unavailable", report)
+                    else:
+                        self.assertIn("scheme https", report)
+                        self.assertIn("hostname redirect.example", report)
+                        self.assertIn("path present true", report)
+                    self.assertNotIn("/path", all_diagnostics)
+                    self.assertIn("Verification error: `HTTPError: registry redirect rejected", report)
+                    for secret in (raw_location, *secrets, "manifest redirect body"):
+                        self.assertNotIn(secret, all_diagnostics)
+                    self.assertFalse(any("redirect.example" in url for url in request_urls))
+                    self.assertFalse(verification_output.exists())
+                    self.assertFalse(github_output.exists())
 
     def test_malformed_json_fails_closed(self):
         response = _FakeResponse(
