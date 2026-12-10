@@ -140,6 +140,17 @@ class RegistryRequestFailure(ManifestVerificationError):
 
 
 VERIFICATION_SCHEMA_VERSION = "msa.base-image-verification/1.2"
+DIAGNOSTIC_SCHEMA_VERSION = "msa.base-image-verification-diagnostics/1.0"
+_CONFIG_REDIRECT_OUTCOMES = {"not_encountered", "approved_followed", "rejected"}
+
+
+def _set_config_redirect_diagnostic(diagnostic: dict | None, outcome: str) -> None:
+    if diagnostic is None:
+        return
+    diagnostic["outcome"] = outcome
+    diagnostic["destination_hostname"] = (
+        _CONFIG_BLOB_REDIRECT_HOST if outcome == "approved_followed" else None
+    )
 
 
 def _media_type(headers) -> str:
@@ -419,7 +430,7 @@ def _fetch_bytes(
 
         media = _media_type(response.headers)
         if expected_media_types is not None and media not in expected_media_types:
-            raise ManifestVerificationError(f"unexpected registry response media type: {media or '<missing>'}")
+            raise ManifestVerificationError("unexpected registry response media type")
         body = _read_limited(response)
         digest_headers = _header_values(response.headers, "Docker-Content-Digest")
     return body, media, digest_headers, "HTTP 200"
@@ -521,7 +532,7 @@ def _response_status(response) -> int | None:
     return status if isinstance(status, int) else None
 
 
-def _open_redirected_config_blob(target_url: str):
+def _open_redirected_config_blob(target_url: str, redirect_diagnostic: dict | None = None):
     request = urllib.request.Request(
         target_url,
         headers={"User-Agent": _USER_AGENT, "Accept": ACCEPT},
@@ -532,6 +543,8 @@ def _open_redirected_config_blob(target_url: str):
         status = error.code
         error_headers = error.headers
         try:
+            if 300 <= status < 400:
+                _set_config_redirect_diagnostic(redirect_diagnostic, "rejected")
             failure = _config_redirect_failure(status, error_headers, target_url)
         finally:
             error.close()
@@ -541,13 +554,18 @@ def _open_redirected_config_blob(target_url: str):
 
     status = _response_status(response)
     if status is not None and 300 <= status < 400:
+        _set_config_redirect_diagnostic(redirect_diagnostic, "rejected")
         failure = _config_redirect_failure(status, response.headers, target_url)
         response.close()
         raise failure
     return response
 
 
-def _open_config_blob_response(request_url: str, headers: dict[str, str]):
+def _open_config_blob_response(
+    request_url: str,
+    headers: dict[str, str],
+    redirect_diagnostic: dict | None = None,
+):
     request = urllib.request.Request(
         request_url,
         headers={"User-Agent": _USER_AGENT, **headers},
@@ -562,6 +580,11 @@ def _open_config_blob_response(request_url: str, headers: dict[str, str]):
             target_url = _validated_config_blob_redirect(error_headers) if status == 307 else None
         finally:
             error.close()
+        if 300 <= status < 400:
+            _set_config_redirect_diagnostic(
+                redirect_diagnostic,
+                "approved_followed" if target_url is not None else "rejected",
+            )
         if target_url is None:
             raise RegistryRequestFailure(
                 "image_config_request",
@@ -569,7 +592,7 @@ def _open_config_blob_response(request_url: str, headers: dict[str, str]):
                 location_present=location_present,
                 redirect_destination=destination,
             ) from None
-        return _open_redirected_config_blob(target_url), target_url
+        return _open_redirected_config_blob(target_url, redirect_diagnostic), target_url
     except Exception as error:
         raise RegistryRequestFailure("image_config_request", error_type=type(error).__name__) from None
 
@@ -578,6 +601,10 @@ def _open_config_blob_response(request_url: str, headers: dict[str, str]):
         location_present, destination = _safe_redirect_destination(response.headers, request_url)
         target_url = _validated_config_blob_redirect(response.headers) if status == 307 else None
         response.close()
+        _set_config_redirect_diagnostic(
+            redirect_diagnostic,
+            "approved_followed" if target_url is not None else "rejected",
+        )
         if target_url is None:
             raise RegistryRequestFailure(
                 "image_config_request",
@@ -585,7 +612,7 @@ def _open_config_blob_response(request_url: str, headers: dict[str, str]):
                 location_present=location_present,
                 redirect_destination=destination,
             )
-        return _open_redirected_config_blob(target_url), target_url
+        return _open_redirected_config_blob(target_url, redirect_diagnostic), target_url
     return response, request_url
 
 
@@ -609,8 +636,16 @@ def _config_response_url_matches(response_url: str, request_url: str) -> bool:
         return False
 
 
-def _fetch_config_blob_bytes(request_url: str, headers: dict[str, str]) -> tuple[bytes, str, list[str], str]:
-    response, expected_response_url = _open_config_blob_response(request_url, headers)
+def _fetch_config_blob_bytes(
+    request_url: str,
+    headers: dict[str, str],
+    redirect_diagnostic: dict | None = None,
+) -> tuple[bytes, str, list[str], str]:
+    response, expected_response_url = _open_config_blob_response(
+        request_url,
+        headers,
+        redirect_diagnostic,
+    )
     with response:
         status = _response_status(response)
         if status is not None and 300 <= status < 400:
@@ -630,7 +665,7 @@ def _fetch_config_blob_bytes(request_url: str, headers: dict[str, str]) -> tuple
 
         media = _media_type(response.headers)
         if media not in CONFIG_TYPES | {"application/octet-stream"}:
-            raise ManifestVerificationError(f"unexpected registry response media type: {media or '<missing>'}")
+            raise ManifestVerificationError("unexpected registry response media type")
         body = _read_limited(response)
         digest_headers = _header_values(response.headers, "Docker-Content-Digest")
     return body, media, digest_headers, "HTTP 200"
@@ -642,6 +677,7 @@ def _verify_config_blob(
     repository: str,
     config_descriptor: dict,
     authorization: dict[str, str],
+    redirect_diagnostic: dict | None = None,
 ) -> dict:
     descriptor_media, digest, size = _validate_descriptor(
         config_descriptor,
@@ -650,7 +686,11 @@ def _verify_config_blob(
         max_size=MAX_METADATA_RESPONSE_BYTES,
     )
     request_url = f"https://{registry}/v2/{repository}/blobs/{digest}"
-    body, response_media, response_digest, response_status = _fetch_config_blob_bytes(request_url, authorization)
+    body, response_media, response_digest, response_status = _fetch_config_blob_bytes(
+        request_url,
+        authorization,
+        redirect_diagnostic,
+    )
     if response_media not in {descriptor_media, "application/octet-stream"}:
         raise ManifestVerificationError("image config response media type differs from its descriptor")
     if len(body) != size:
@@ -676,7 +716,7 @@ def _verify_config_blob(
     }
 
 
-def _resolve_one(reference: dict) -> dict:
+def _resolve_one(reference: dict, redirect_diagnostic: dict | None = None) -> dict:
     token_body, _, _, _ = _fetch_json(
         reference["token_url"],
         {"Accept": "application/json"},
@@ -758,6 +798,7 @@ def _resolve_one(reference: dict) -> dict:
             repository=repository,
             config_descriptor=config_descriptor,
             authorization=auth,
+            redirect_diagnostic=redirect_diagnostic,
         )
         return {
             **common,
@@ -1001,18 +1042,66 @@ def _verified_document(results: list[dict], run_id: str, run_attempt: str) -> di
     }
 
 
+def _verification_diagnostic_document(
+    results: list[dict],
+    redirect_diagnostics: dict[str, dict],
+    run_id: str | None,
+    run_attempt: str | None,
+) -> dict:
+    result_by_name = {result["name"]: result for result in results}
+    images = {}
+    for reference in IMAGE_REFERENCES:
+        name = reference["name"]
+        redirect = redirect_diagnostics.get(name, {})
+        outcome = redirect.get("outcome")
+        if outcome not in _CONFIG_REDIRECT_OUTCOMES:
+            outcome = "rejected"
+        hostname = _CONFIG_BLOB_REDIRECT_HOST if outcome == "approved_followed" else None
+        result = result_by_name.get(name, {})
+        images[name] = {
+            "status": (
+                result.get("status")
+                if result.get("status") in {"VERIFIED", "FAILED"}
+                else "FAILED"
+            ),
+            "config_blob_redirect": {
+                "outcome": outcome,
+                "destination_hostname": hostname,
+            },
+        }
+    success = bool(results) and all(result.get("status") == "VERIFIED" for result in results)
+    return {
+        "schema_version": DIAGNOSTIC_SCHEMA_VERSION,
+        "run_id": (
+            run_id
+            if isinstance(run_id, str) and re.fullmatch(r"[0-9]+", run_id)
+            else None
+        ),
+        "run_attempt": (
+            run_attempt if isinstance(run_attempt, str) and re.fullmatch(r"[0-9]+", run_attempt) else None
+        ),
+        "status": "VERIFIED" if success else "FAILED",
+        "images": images,
+    }
+
+
 def verify_references(
     timestamp: str | None = None,
     *,
     verification_output: Path | None = None,
+    diagnostic_output: Path | None = None,
     github_output: Path | None = None,
     run_id: str | None = None,
     run_attempt: str | None = None,
 ) -> tuple[str, bool]:
     results = []
+    redirect_diagnostics = {
+        reference["name"]: {"outcome": "not_encountered", "destination_hostname": None}
+        for reference in IMAGE_REFERENCES
+    }
     for reference in IMAGE_REFERENCES:
         try:
-            results.append(_resolve_one(reference))
+            results.append(_resolve_one(reference, redirect_diagnostics[reference["name"]]))
         except Exception as exc:
             if isinstance(exc, RegistryRequestFailure):
                 failure_record = exc.as_record()
@@ -1039,6 +1128,17 @@ def verify_references(
             )
     report = _render_report(results, timestamp or datetime.now(UTC).isoformat())
     success = all(result["status"] == "VERIFIED" for result in results)
+    if diagnostic_output is not None:
+        document = _verification_diagnostic_document(
+            results,
+            redirect_diagnostics,
+            run_id,
+            run_attempt,
+        )
+        diagnostic_output.parent.mkdir(parents=True, exist_ok=True)
+        with diagnostic_output.open("x", encoding="utf-8") as stream:
+            json.dump(document, stream, sort_keys=True, separators=(",", ":"))
+            stream.write("\n")
     if success and (verification_output is not None or github_output is not None):
         if not isinstance(run_id, str) or not re.fullmatch(r"[0-9]+", run_id):
             raise ValueError("a decimal workflow run ID is required to emit build verification evidence")
@@ -1063,12 +1163,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--verification-output", type=Path)
+    parser.add_argument("--diagnostic-output", type=Path)
     parser.add_argument("--github-output", type=Path)
     parser.add_argument("--run-id")
     parser.add_argument("--run-attempt")
     args = parser.parse_args()
     report, success = verify_references(
         verification_output=args.verification_output,
+        diagnostic_output=args.diagnostic_output,
         github_output=args.github_output,
         run_id=args.run_id,
         run_attempt=args.run_attempt,

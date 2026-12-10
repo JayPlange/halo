@@ -444,6 +444,7 @@ def _run_verifier_main(reference, fake_open, root):
     report_path = root / "report.md"
     summary_path = root / "GITHUB_STEP_SUMMARY"
     verification_path = root / "verification.json"
+    diagnostic_path = root / "verification-diagnostics.json"
     github_output = root / "GITHUB_OUTPUT"
     stdout = io.StringIO()
     stderr = io.StringIO()
@@ -458,6 +459,7 @@ def _run_verifier_main(reference, fake_open, root):
         "verify_base_manifests.py",
         "--report", str(report_path),
         "--verification-output", str(verification_path),
+        "--diagnostic-output", str(diagnostic_path),
         "--github-output", str(github_output),
         "--run-id", WORKFLOW_RUN_ID,
         "--run-attempt", WORKFLOW_RUN_ATTEMPT,
@@ -485,6 +487,7 @@ def _run_verifier_main(reference, fake_open, root):
         "logs": logs.getvalue(),
         "root_level_restored": root_logger.level == previous_root_level,
         "verification_path": verification_path,
+        "diagnostic_path": diagnostic_path,
         "github_output": github_output,
     }
 
@@ -2057,6 +2060,194 @@ class ImageBuildPipelineTests(unittest.TestCase):
             workflow,
         )
         self.assertEqual(workflow.count("default: false"), 3)
+        verify_job = _yaml_job_block(workflow, "verify-base-manifests")
+        artifact_step = _yaml_step_block(verify_job, "Retain base-image verification evidence")
+        self.assertIn("if: ${{ always() }}", artifact_step)
+        self.assertIn("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9", artifact_step)
+        self.assertIn("msa-base-image-manifest-report.md", artifact_step)
+        self.assertIn("msa-base-image-verification.json", artifact_step)
+        self.assertIn("msa-base-image-verification-diagnostics.json", artifact_step)
+        self.assertIn("retention-days: 7", artifact_step)
+        self.assertIn("if-no-files-found: ignore", artifact_step)
+        build_condition = _workflow_job_condition(workflow, "build")
+        self.assertFalse(
+            _evaluate_github_condition(
+                build_condition,
+                event_name="push",
+                ref="refs/heads/msa/baseline-a-image-build-integration",
+                inputs={},
+                publish_enabled=False,
+            )
+        )
+        self.assertFalse(
+            _evaluate_github_condition(
+                build_condition,
+                event_name="workflow_dispatch",
+                ref="refs/heads/msa/baseline-a-image-build-integration",
+                inputs={"verify_base_images": True, "build_images": False, "publish_images": False},
+                publish_enabled=False,
+            )
+        )
+
+    def test_verification_diagnostics_capture_safe_redirect_outcomes_only(self):
+        reference = verify_base_manifests.IMAGE_REFERENCES[0]
+        approved_host = verify_base_manifests._CONFIG_BLOB_REDIRECT_HOST
+        sensitive = (
+            "signed-token",
+            "opaque-private-path",
+            "query-signature-secret",
+            "credential-secret",
+            "exception-private-message",
+        )
+
+        # A successful direct-manifest check without a config redirect records no redirect.
+        ordinary_fixture = _direct_manifest_fixture(reference)
+        with tempfile.TemporaryDirectory() as temporary:
+            ordinary = _run_verifier_main(reference, ordinary_fixture["open"], Path(temporary))
+            self.assertEqual(ordinary["exit_code"], 0)
+            ordinary_doc = json.loads(ordinary["diagnostic_path"].read_text(encoding="utf-8"))
+            ordinary_image = ordinary_doc["images"][reference["name"]]
+            self.assertEqual(ordinary_image["config_blob_redirect"]["outcome"], "not_encountered")
+            self.assertIsNone(ordinary_image["config_blob_redirect"]["destination_hostname"])
+
+        # An approved 307 is represented only by its fixed allowlisted hostname.
+        approved_location = (
+            f"https://{approved_host}/opaque-private-path/signed-token"
+            "?X-Amz-Signature=query-signature-secret&credential=credential-secret"
+        )
+        approved_fixture = _config_redirect_fixture(reference, approved_location)
+        with tempfile.TemporaryDirectory() as temporary:
+            approved = _run_verifier_main(reference, approved_fixture["open"], Path(temporary))
+            self.assertEqual(approved["exit_code"], 0)
+            approved_text = approved["diagnostic_path"].read_text(encoding="utf-8")
+            approved_doc = json.loads(approved_text)
+            approved_image = approved_doc["images"][reference["name"]]
+            self.assertEqual(approved_image["config_blob_redirect"]["outcome"], "approved_followed")
+            self.assertEqual(approved_image["config_blob_redirect"]["destination_hostname"], approved_host)
+            self.assertEqual(
+                set(approved_image["config_blob_redirect"]),
+                {"outcome", "destination_hostname"},
+            )
+            for secret in sensitive:
+                self.assertNotIn(secret, approved_text)
+            self.assertNotIn(approved_location, approved_text)
+            self.assertNotIn("https://", approved_text)
+            self.assertNotIn("/opaque", approved_text)
+
+        # An unapproved redirect fails closed; arbitrary exception text is also never serialized.
+        rejected_location = "https://attacker.invalid/opaque-private-path?sig=query-signature-secret"
+        rejected_fixture = _config_redirect_fixture(reference, rejected_location)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            rejected = _run_verifier_main(reference, rejected_fixture["open"], Path(temporary))
+            rejected_doc = json.loads(rejected["diagnostic_path"].read_text(encoding="utf-8"))
+            rejected_image = rejected_doc["images"][reference["name"]]
+            rejected_text = rejected["diagnostic_path"].read_text(encoding="utf-8")
+            combined = "\n".join(
+                (
+                    rejected_text,
+                    rejected["report"],
+                    rejected["summary"],
+                    rejected["stdout"],
+                    rejected["stderr"],
+                    rejected["logs"],
+                )
+            )
+            self.assertEqual(rejected["exit_code"], 1)
+            self.assertEqual(rejected_image["status"], "FAILED")
+            self.assertEqual(rejected_image["config_blob_redirect"]["outcome"], "rejected")
+            self.assertIsNone(rejected_image["config_blob_redirect"]["destination_hostname"])
+            self.assertEqual(len(rejected_fixture["requests"]), 4)
+            self.assertTrue(rejected_fixture["initial_error_body"].closed)
+            self.assertIsNone(rejected_fixture["target_response"]())
+            self.assertFalse(rejected["verification_path"].exists())
+            self.assertFalse(rejected["github_output"].exists())
+            for secret in (
+                rejected_location,
+                "https://",
+                "opaque-private-path",
+                "query-signature-secret",
+                "untrusted response body",
+            ):
+                self.assertNotIn(secret, combined)
+            self.assertNotIn("attacker.invalid", rejected_text)
+
+        # An unexpected exception message cannot enter the diagnostic document.
+        exception_requests = []
+
+        def exception_open(request, timeout):
+            exception_requests.append(request.full_url)
+            if request.full_url == reference["token_url"]:
+                return _json_response({"token": "signed-token"}, "application/json", url=request.full_url)[0]
+            raise RuntimeError("exception-private-message https://secret.invalid/path?sig=query-signature-secret")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            failed = _run_verifier_main(reference, exception_open, Path(temporary))
+            failed_text = failed["diagnostic_path"].read_text(encoding="utf-8")
+            failed_doc = json.loads(failed_text)
+            failed_image = failed_doc["images"][reference["name"]]
+            self.assertEqual(failed["exit_code"], 1)
+            self.assertEqual(failed_image["config_blob_redirect"]["outcome"], "not_encountered")
+            self.assertEqual(failed_image["status"], "FAILED")
+            self.assertNotIn("exception-private-message", failed_text)
+            self.assertNotIn("secret.invalid", failed_text)
+            self.assertNotIn("query-signature-secret", failed_text)
+            self.assertFalse(failed["verification_path"].exists())
+            self.assertFalse(failed["github_output"].exists())
+
+    def test_untrusted_content_type_is_not_echoed_in_failure_outputs(self):
+        reference = verify_base_manifests.IMAGE_REFERENCES[0]
+        sensitive_media_type = (
+            "https://private.example/secret/path?query-key=query-value&marker=content-type-secret"
+        )
+        sensitive_parts = (
+            sensitive_media_type,
+            "https://private.example",
+            "private.example",
+            "/secret/path",
+            "query-key",
+            "query-value",
+            "content-type-secret",
+        )
+
+        for label in ("manifest response", "config response"):
+            with self.subTest(response=label), tempfile.TemporaryDirectory() as temporary:
+                fixture_options = (
+                    {"config_response_media": sensitive_media_type}
+                    if label == "config response"
+                    else {}
+                )
+                fixture = _direct_manifest_fixture(reference, **fixture_options)
+                if label == "manifest response":
+                    fixture["tag_response"].headers = {"Content-Type": sensitive_media_type}
+
+                result = _run_verifier_main(reference, fixture["open"], Path(temporary))
+                diagnostic_text = result["diagnostic_path"].read_text(encoding="utf-8")
+                diagnostic = json.loads(diagnostic_text)
+                image_diagnostic = diagnostic["images"][reference["name"]]
+                outputs = "\n".join(
+                    (
+                        result["report"],
+                        result["summary"],
+                        result["stdout"],
+                        result["stderr"],
+                        result["logs"],
+                        diagnostic_text,
+                    )
+                )
+
+                self.assertEqual(result["exit_code"], 1)
+                self.assertIn("Status: **FAILED**", result["report"])
+                self.assertIn("unexpected registry response media type", result["report"])
+                self.assertEqual(image_diagnostic["status"], "FAILED")
+                self.assertEqual(
+                    image_diagnostic["config_blob_redirect"]["outcome"],
+                    "not_encountered",
+                )
+                for sensitive_part in sensitive_parts:
+                    self.assertNotIn(sensitive_part, outputs)
+                self.assertFalse(result["verification_path"].exists())
+                self.assertFalse(result["github_output"].exists())
 
     def test_build_consumes_same_run_verifier_output_and_checks_vllm_version(self):
         workflow = (REPO / ".github/workflows/msa-baseline-a-images.yml").read_text(encoding="utf-8")

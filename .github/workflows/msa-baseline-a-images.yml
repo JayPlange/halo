@@ -82,9 +82,22 @@ jobs:
           python3 projects/minimum_safe_action/image_build/verify_base_manifests.py \
             --report "$RUNNER_TEMP/msa-base-image-manifest-report.md" \
             --verification-output "$RUNNER_TEMP/msa-base-image-verification.json" \
+            --diagnostic-output "$RUNNER_TEMP/msa-base-image-verification-diagnostics.json" \
             --github-output "$GITHUB_OUTPUT" \
             --run-id "$GITHUB_RUN_ID" \
             --run-attempt "$GITHUB_RUN_ATTEMPT"
+
+      - name: Retain base-image verification evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: msa-base-image-verification-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/msa-base-image-manifest-report.md
+            ${{ runner.temp }}/msa-base-image-verification.json
+            ${{ runner.temp }}/msa-base-image-verification-diagnostics.json
+          if-no-files-found: ignore
+          retention-days: 7
 
   build:
     if: ${{ github.event_name == 'workflow_dispatch' && !inputs.verify_base_images && (inputs.build_images || inputs.publish_images) }}
