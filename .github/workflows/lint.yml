@@ -32,6 +32,11 @@ jobs:
         run: |
           version=$(python .github/scripts/locked_version.py ruff)
           pip install "ruff==$version"
+      - name: Print MSA formatting diff (temporary diagnostic)
+        run: |
+          ruff format --diff \
+            projects/minimum_safe_action/image_build/verify_base_manifests.py \
+            projects/minimum_safe_action/tests/test_image_build_pipeline.py
       - name: ruff format --check
         run: ruff format --check .
       - name: ruff check
