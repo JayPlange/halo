@@ -1,3 +1,15 @@
+# Current status update (2026-12-10, digest-lookup output suppression regression)
+
+- **Implemented locally:** manifest SHA-256 is calculated over the exact response bytes read through the existing bounded reader. `Docker-Content-Digest` is optional; when present, malformed, duplicate, and mismatching values fail closed. Evidence distinguishes local calculation from a present-and-verified registry header.
+- **Index resolution:** each child manifest's calculated digest is always compared with its parent index descriptor, whether or not the registry returned a digest header. The build reference remains the verified child digest.
+- **Direct-manifest resolution:** after calculating the tag-response digest, the verifier performs a bounded, no-redirect manifest GET by that immutable digest. It requires HTTP 200, consistent supported media types, valid manifest structure, and response bytes hashing to the requested digest. It never falls back to the tag. No image layers are requested; only the existing bounded config-blob request is used for platform verification.
+- **Evidence contract:** verifier and context builder now require `msa.base-image-verification/1.2`. Evidence records `calculation: sha256-exact-response-bytes`, calculated digest, optional registry-header presence/value/verification, parent-descriptor comparison status, and the direct-manifest digest lookup result. Old 1.1 or incomplete evidence is rejected before build outputs.
+- **Regression coverage:** added a production-path test that drives changed digest-addressed lookup bytes through `verify_references`; it confirms failure and that neither verification evidence nor `GITHUB_OUTPUT` is created.
+- **Focused validation:** `C:\Users\Edwin\AppData\Local\Programs\Python\Python312\python.exe -B -m unittest projects.minimum_safe_action.tests.test_image_build_pipeline -v` ran under **Python 3.12.10**: **54 tests passed**. `git diff --check` passed. Tests use synthetic HTTP responses; no registry was contacted. The repository `.venv` is absent, and this was not a full installation of HALO's locked dependency environment; no packages were installed.
+- **Current repository state:** branch `msa/baseline-a-image-build-integration`, HEAD `0ab43e2735fc18984f742e954b5f2af8d22f67f0`. This implementation is uncommitted. No external operation occurred. Live registry behavior, image build/publish, private bucket access, Hugging Face Jobs, inference, training, and spending remain unverified/not performed. Baseline A remains blocked.
+
+**Next milestone:** independent review of the local verifier and schema 1.2 builder contract. Do not commit, push, run workflows, access registries, build/publish images, or launch Baseline A without separate authorization.
+
 # Current status update (2026-12-10, null schema-version coverage and local commit)
 
 - **Independent review:** CONDITIONAL PASS. It confirmed the strict-type checks and recursive duplicate-key rejection, with Python 3.12 execution unavailable and an explicit null schema-version regression case requested.

@@ -12,7 +12,7 @@ from typing import Any
 PROJECT = Path("projects/minimum_safe_action")
 IMAGE_BUILD = PROJECT / "image_build"
 OPENAI_VERSION = "1.109.1"
-VERIFICATION_SCHEMA_VERSION = "msa.base-image-verification/1.1"
+VERIFICATION_SCHEMA_VERSION = "msa.base-image-verification/1.2"
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _RUN_ID_RE = re.compile(r"[0-9]+\Z")
 INDEX_MEDIA_TYPES = {
@@ -47,6 +47,61 @@ def _load_json_document(path: Path, label: str) -> Any:
         )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"{label} is missing or invalid JSON") from exc
+
+
+def _validate_digest_evidence(
+    evidence: Any,
+    digest: str,
+    *,
+    parent_descriptor_digest: str | None,
+    label: str,
+) -> None:
+    if not isinstance(evidence, dict) or set(evidence) != {
+        "calculation", "calculated_digest", "registry_header", "parent_descriptor"
+    }:
+        raise ValueError(f"{label} digest evidence is malformed")
+    if (
+        evidence["calculation"] != "sha256-exact-response-bytes"
+        or evidence["calculated_digest"] != digest
+        or not _DIGEST_RE.fullmatch(digest)
+    ):
+        raise ValueError(f"{label} calculated digest is inconsistent")
+
+    header = evidence["registry_header"]
+    if not isinstance(header, dict) or set(header) != {"present", "value", "verified"}:
+        raise ValueError(f"{label} registry digest-header evidence is malformed")
+    if type(header["present"]) is not bool or type(header["verified"]) is not bool:
+        raise ValueError(f"{label} registry digest-header flags must be booleans")
+    if header["present"]:
+        if (
+            header["value"] != digest
+            or not isinstance(header["value"], str)
+            or not _DIGEST_RE.fullmatch(header["value"])
+            or header["verified"] is not True
+        ):
+            raise ValueError(f"{label} registry digest header was not verified")
+    elif header["value"] is not None or header["verified"] is not False:
+        raise ValueError(f"{label} absent registry digest header is misrepresented")
+
+    parent = evidence["parent_descriptor"]
+    if not isinstance(parent, dict) or set(parent) != {"compared", "expected_digest", "passed"}:
+        raise ValueError(f"{label} parent-descriptor evidence is malformed")
+    if type(parent["compared"]) is not bool:
+        raise ValueError(f"{label} parent-descriptor comparison flag must be a boolean")
+    if parent_descriptor_digest is None:
+        if (
+            parent["compared"] is not False
+            or parent["expected_digest"] is not None
+            or parent["passed"] is not None
+        ):
+            raise ValueError(f"{label} unexpectedly claims a parent-descriptor comparison")
+    elif (
+        parent["compared"] is not True
+        or parent["expected_digest"] != parent_descriptor_digest
+        or parent["passed"] is not True
+        or parent_descriptor_digest != digest
+    ):
+        raise ValueError(f"{label} parent-descriptor comparison is missing or failed")
 VERIFIED_IMAGES = {
     "HALO serving": {
         "registry": "public.ecr.aws",
@@ -107,7 +162,7 @@ def verified_base_images(
     resolved: dict[str, str] = {}
     required_fields = {
         "registry", "repository", "tag", "configured_reference", "canonical_reference",
-        "resolution_kind", "tag_response", "platform_manifest", "platform",
+        "resolution_kind", "tag_response", "platform_manifest", "direct_digest_lookup", "platform",
         "platform_evidence_source", "config_blob", "build_reference", "status",
     }
     destinations = {"HALO serving": "serving", "Python evaluator": "evaluator"}
@@ -121,7 +176,7 @@ def verified_base_images(
             raise ValueError(f"{name} verification is not VERIFIED for linux/amd64")
 
         tag_request = f"https://{expected['registry']}/v2/{expected['repository']}/manifests/{expected['tag']}"
-        response_fields = {"request", "status", "media_type", "digest"}
+        response_fields = {"request", "status", "media_type", "digest", "digest_evidence"}
         tag_response = item["tag_response"]
         if not isinstance(tag_response, dict) or set(tag_response) != response_fields:
             raise ValueError(f"{name} tag response evidence is malformed")
@@ -133,6 +188,12 @@ def verified_base_images(
             or not _DIGEST_RE.fullmatch(tag_response["digest"])
         ):
             raise ValueError(f"{name} tag response evidence is invalid")
+        _validate_digest_evidence(
+            tag_response["digest_evidence"],
+            tag_response["digest"],
+            parent_descriptor_digest=None,
+            label=f"{name} tag response",
+        )
 
         platform_manifest = item["platform_manifest"]
         if not isinstance(platform_manifest, dict) or set(platform_manifest) != response_fields:
@@ -151,8 +212,15 @@ def verified_base_images(
                 tag_response["media_type"] not in INDEX_MEDIA_TYPES
                 or item["platform_evidence_source"] != "index-descriptor"
                 or item["config_blob"] is not None
+                or item["direct_digest_lookup"] is not None
             ):
                 raise ValueError(f"{name} index resolution evidence is inconsistent")
+            _validate_digest_evidence(
+                platform_manifest["digest_evidence"],
+                platform_manifest["digest"],
+                parent_descriptor_digest=platform_manifest["digest"],
+                label=f"{name} platform manifest",
+            )
             expected_platform_request = (
                 f"https://{expected['registry']}/v2/{expected['repository']}/manifests/{platform_manifest['digest']}"
             )
@@ -162,9 +230,41 @@ def verified_base_images(
                 or item["platform_evidence_source"] != "image-config"
                 or tag_response["digest"] != platform_manifest["digest"]
                 or platform_manifest["media_type"] != tag_response["media_type"]
-                or platform_manifest["request"] != tag_request
             ):
                 raise ValueError(f"{name} direct manifest evidence is inconsistent")
+            _validate_digest_evidence(
+                platform_manifest["digest_evidence"],
+                platform_manifest["digest"],
+                parent_descriptor_digest=None,
+                label=f"{name} digest-resolved platform manifest",
+            )
+            lookup = item["direct_digest_lookup"]
+            lookup_fields = {
+                "request", "status", "media_type", "requested_digest", "calculated_digest",
+                "matches_requested_digest", "digest_evidence",
+            }
+            if not isinstance(lookup, dict) or set(lookup) != lookup_fields:
+                raise ValueError(f"{name} direct digest lookup evidence is malformed")
+            if (
+                lookup["request"] != f"https://{expected['registry']}/v2/{expected['repository']}/manifests/{tag_response['digest']}"
+                or lookup["status"] != "HTTP 200"
+                or lookup["media_type"] != tag_response["media_type"]
+                or lookup["requested_digest"] != tag_response["digest"]
+                or lookup["calculated_digest"] != tag_response["digest"]
+                or lookup["matches_requested_digest"] is not True
+                or lookup["request"] != platform_manifest["request"]
+                or lookup["status"] != platform_manifest["status"]
+                or lookup["media_type"] != platform_manifest["media_type"]
+                or lookup["calculated_digest"] != platform_manifest["digest"]
+                or lookup["digest_evidence"] != platform_manifest["digest_evidence"]
+            ):
+                raise ValueError(f"{name} direct digest lookup result is inconsistent")
+            _validate_digest_evidence(
+                lookup["digest_evidence"],
+                lookup["calculated_digest"],
+                parent_descriptor_digest=None,
+                label=f"{name} direct digest lookup",
+            )
             config_blob = item["config_blob"]
             config_fields = {
                 "request", "status", "media_type", "descriptor_media_type", "digest", "size"
@@ -187,7 +287,7 @@ def verified_base_images(
                 or config_blob["size"] > 1024 * 1024
             ):
                 raise ValueError(f"{name} image config response evidence is invalid")
-            expected_platform_request = tag_request
+            expected_platform_request = lookup["request"]
         else:
             raise ValueError(f"{name} verification has an unsupported resolution kind")
 

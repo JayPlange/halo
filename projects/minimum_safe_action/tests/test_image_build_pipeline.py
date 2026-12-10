@@ -34,6 +34,23 @@ _GITHUB_EXPRESSION_PREFIX = "$" + "{{"
 
 def _synthetic_verification_report():
     images = {}
+
+    def digest_evidence(digest, *, parent=None, header_present=True):
+        return {
+            "calculation": "sha256-exact-response-bytes",
+            "calculated_digest": digest,
+            "registry_header": {
+                "present": header_present,
+                "value": digest if header_present else None,
+                "verified": header_present,
+            },
+            "parent_descriptor": {
+                "compared": parent is not None,
+                "expected_digest": parent,
+                "passed": True if parent is not None else None,
+            },
+        }
+
     for name, expected, digest, tag_digest in (
         ("HALO serving", prepare_contexts.VERIFIED_IMAGES["HALO serving"], SERVER_DIGEST, "sha256:" + "c" * 64),
         ("Python evaluator", prepare_contexts.VERIFIED_IMAGES["Python evaluator"], EVALUATOR_DIGEST, "sha256:" + "d" * 64),
@@ -47,13 +64,16 @@ def _synthetic_verification_report():
                 "status": "HTTP 200",
                 "media_type": "application/vnd.oci.image.index.v1+json",
                 "digest": tag_digest,
+                "digest_evidence": digest_evidence(tag_digest),
             },
             "platform_manifest": {
                 "request": root + digest,
                 "status": "HTTP 200",
                 "media_type": "application/vnd.oci.image.manifest.v1+json",
                 "digest": digest,
+                "digest_evidence": digest_evidence(digest, parent=digest),
             },
+            "direct_digest_lookup": None,
             "platform": "linux/amd64",
             "platform_evidence_source": "index-descriptor",
             "config_blob": None,
@@ -82,6 +102,14 @@ def _direct_manifest_fixture(
     config_response_media="application/octet-stream",
     config_content_length=True,
     config_status=200,
+    manifest_digest_header=True,
+    manifest_digest_header_values=None,
+    digest_lookup_header=True,
+    digest_lookup_header_values=None,
+    digest_lookup_status=200,
+    digest_lookup_response_media=None,
+    digest_lookup_document_media=None,
+    digest_lookup_body=None,
 ):
     registry_root = f"https://{reference['registry']}/v2/{reference['repository']}/"
     tag_url = registry_root + f"manifests/{reference['tag']}"
@@ -106,7 +134,46 @@ def _direct_manifest_fixture(
         },
         "layers": [],
     }
-    manifest_response, manifest_bytes = _json_response(value, manifest_type, url=tag_url)
+    manifest_response, manifest_bytes = _json_response(
+        value,
+        manifest_type,
+        url=tag_url,
+        digest_header=manifest_digest_header,
+    )
+    if manifest_digest_header_values is not None:
+        manifest_response.headers = _HeaderValues(
+            {"Content-Type": manifest_type, "Docker-Content-Digest": manifest_digest_header_values}
+        )
+    tag_digest = "sha256:" + hashlib.sha256(manifest_bytes).hexdigest()
+    lookup_value = dict(value)
+    if digest_lookup_document_media is not None:
+        lookup_value["mediaType"] = digest_lookup_document_media
+    if digest_lookup_body is None:
+        digest_lookup_response, digest_lookup_bytes = _json_response(
+            lookup_value,
+            digest_lookup_response_media or manifest_type,
+            url=registry_root + f"manifests/{tag_digest}",
+            status=digest_lookup_status,
+            digest_header=digest_lookup_header,
+        )
+    else:
+        lookup_headers = {"Content-Type": digest_lookup_response_media or manifest_type}
+        if digest_lookup_header:
+            lookup_headers["Docker-Content-Digest"] = "sha256:" + hashlib.sha256(digest_lookup_body).hexdigest()
+        digest_lookup_bytes = digest_lookup_body
+        digest_lookup_response = _FakeResponse(
+            digest_lookup_bytes,
+            headers=lookup_headers,
+            status=digest_lookup_status,
+            url=registry_root + f"manifests/{tag_digest}",
+        )
+    if digest_lookup_header_values is not None:
+        digest_lookup_response.headers = _HeaderValues(
+            {
+                "Content-Type": digest_lookup_response_media or manifest_type,
+                "Docker-Content-Digest": digest_lookup_header_values,
+            }
+        )
     token_response, _ = _json_response(
         {"token": "synthetic-token"},
         "application/json",
@@ -121,7 +188,7 @@ def _direct_manifest_fixture(
         status=config_status,
         url=registry_root + f"blobs/{descriptor_digest}",
     )
-    responses = [token_response, manifest_response, config_response]
+    responses = [token_response, manifest_response, digest_lookup_response, config_response]
     requests = []
 
     def fake_open(request, timeout):
@@ -134,7 +201,12 @@ def _direct_manifest_fixture(
         "open": fake_open,
         "requests": requests,
         "responses": responses,
-        "tag_digest": "sha256:" + hashlib.sha256(manifest_bytes).hexdigest(),
+        "tag_digest": tag_digest,
+        "tag_bytes": manifest_bytes,
+        "digest_lookup_bytes": digest_lookup_bytes,
+        "tag_response": manifest_response,
+        "digest_lookup_response": digest_lookup_response,
+        "digest_url": registry_root + f"manifests/{tag_digest}",
         "config_digest": descriptor_digest,
         "config_body": config_body,
         "tag_url": tag_url,
@@ -268,6 +340,17 @@ def _json_response(value, media_type, *, url, status=200, digest_header=True):
     return _FakeResponse(body, headers=headers, status=status, url=url), body
 
 
+class _HeaderValues(dict):
+    def __init__(self, headers):
+        super().__init__({"Content-Type": headers["Content-Type"]})
+        self.digest_values = headers.get("Docker-Content-Digest", [])
+
+    def get_all(self, name):
+        if name.lower() == "docker-content-digest":
+            return list(self.digest_values)
+        return None
+
+
 def _use_synthetic_transport(fake_open):
     """Patch only the verifier's private response seam; production callers cannot inject an opener."""
     return patch.object(
@@ -319,6 +402,10 @@ class ImageBuildPipelineTests(unittest.TestCase):
         stale_attempt = json.loads(json.dumps(good))
         stale_attempt["run_attempt"] = "2"
         cases.append(("stale attempt", stale_attempt, WORKFLOW_RUN_ID, WORKFLOW_RUN_ATTEMPT))
+
+        incomplete_digest_evidence = json.loads(json.dumps(good))
+        del incomplete_digest_evidence["images"]["HALO serving"]["tag_response"]["digest_evidence"]
+        cases.append(("incomplete digest evidence", incomplete_digest_evidence, WORKFLOW_RUN_ID, WORKFLOW_RUN_ATTEMPT))
 
         missing = None
         with tempfile.TemporaryDirectory() as temporary:
@@ -1030,6 +1117,18 @@ class ImageBuildPipelineTests(unittest.TestCase):
                 self.assertTrue(requests[2].full_url.endswith(f"/manifests/{child_digest}"))
 
     def test_verifier_emits_same_run_build_evidence_only_after_both_images_verify(self):
+        def digest_evidence(digest, *, parent=None):
+            return {
+                "calculation": "sha256-exact-response-bytes",
+                "calculated_digest": digest,
+                "registry_header": {"present": True, "value": digest, "verified": True},
+                "parent_descriptor": {
+                    "compared": parent is not None,
+                    "expected_digest": parent,
+                    "passed": True if parent is not None else None,
+                },
+            }
+
         def result(reference, digest, tag_digest):
             root = f"https://{reference['registry']}/v2/{reference['repository']}/manifests/"
             return {
@@ -1045,13 +1144,16 @@ class ImageBuildPipelineTests(unittest.TestCase):
                     "status": "HTTP 200",
                     "media_type": "application/vnd.oci.image.index.v1+json",
                     "digest": tag_digest,
+                    "digest_evidence": digest_evidence(tag_digest),
                 },
                 "platform_manifest": {
                     "request": root + digest,
                     "status": "HTTP 200",
                     "media_type": "application/vnd.oci.image.manifest.v1+json",
                     "digest": digest,
+                    "digest_evidence": digest_evidence(digest, parent=digest),
                 },
+                "direct_digest_lookup": None,
                 "platform": "linux/amd64",
                 "platform_evidence_source": "index-descriptor",
                 "config_blob": None,
@@ -1079,7 +1181,7 @@ class ImageBuildPipelineTests(unittest.TestCase):
                 )
             self.assertTrue(success)
             document = json.loads(verification_path.read_text(encoding="utf-8"))
-            self.assertEqual(document["schema_version"], "msa.base-image-verification/1.1")
+            self.assertEqual(document["schema_version"], "msa.base-image-verification/1.2")
             self.assertEqual(document["run_id"], WORKFLOW_RUN_ID)
             self.assertEqual(document["run_attempt"], WORKFLOW_RUN_ATTEMPT)
             encoded = output_path.read_text(encoding="utf-8").strip().split("=", 1)[1]
@@ -1102,6 +1204,45 @@ class ImageBuildPipelineTests(unittest.TestCase):
             self.assertFalse(success)
             self.assertFalse(failed_verification.exists())
             self.assertFalse(failed_output.exists())
+
+    def test_direct_digest_lookup_failure_prevents_verification_and_github_outputs(self):
+        serving_reference, evaluator_reference = verify_base_manifests.IMAGE_REFERENCES
+        changed_lookup_body = b" " + _direct_manifest_fixture(serving_reference)["tag_bytes"]
+        serving_fixture = _direct_manifest_fixture(
+            serving_reference,
+            digest_lookup_body=changed_lookup_body,
+        )
+        evaluator_fixture = _direct_manifest_fixture(evaluator_reference)
+
+        def fake_open(request, timeout):
+            fixture = serving_fixture if "public.ecr.aws" in request.full_url else evaluator_fixture
+            return fixture["open"](request, timeout)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            verification_output = root / "verification.json"
+            github_output = root / "GITHUB_OUTPUT"
+            with _use_synthetic_transport(fake_open):
+                report, success = verify_base_manifests.verify_references(
+                    timestamp="synthetic-time",
+                    verification_output=verification_output,
+                    github_output=github_output,
+                    run_id=WORKFLOW_RUN_ID,
+                    run_attempt=WORKFLOW_RUN_ATTEMPT,
+                )
+
+            self.assertFalse(success)
+            self.assertIn("digest lookup response bytes differ from the tag manifest", report)
+            self.assertEqual(
+                [request.full_url for request in serving_fixture["requests"]],
+                [
+                    serving_reference["token_url"],
+                    serving_fixture["tag_url"],
+                    serving_fixture["digest_url"],
+                ],
+            )
+            self.assertFalse(verification_output.exists())
+            self.assertFalse(github_output.exists())
 
     def test_manifest_verifier_rejects_missing_amd64_and_digest_mismatch(self):
         def response(body, media_type, digest_override=None, current_registry_host="public.ecr.aws"):
@@ -1221,7 +1362,7 @@ class ImageBuildPipelineTests(unittest.TestCase):
                 self.assertEqual(result["platform"], "linux/amd64")
                 self.assertEqual(
                     [request.full_url for request in fixture["requests"]],
-                    [reference["token_url"], fixture["tag_url"], fixture["blob_url"]],
+                    [reference["token_url"], fixture["tag_url"], fixture["digest_url"], fixture["blob_url"]],
                 )
                 self.assertEqual(fixture["responses"], [])
                 self.assertFalse(any("/layers/" in request.full_url for request in fixture["requests"]))
@@ -1237,6 +1378,7 @@ class ImageBuildPipelineTests(unittest.TestCase):
                     "resolution_kind": evaluator["resolution_kind"],
                     "tag_response": evaluator["tag_response"],
                     "platform_manifest": evaluator["platform_manifest"],
+                    "direct_digest_lookup": evaluator["direct_digest_lookup"],
                     "platform": evaluator["platform"],
                     "platform_evidence_source": evaluator["platform_evidence_source"],
                     "config_blob": evaluator["config_blob"],
@@ -1264,6 +1406,239 @@ class ImageBuildPipelineTests(unittest.TestCase):
                     )["serving"],
                     f"{reference['configured_reference']}@{fixture['tag_digest']}",
                 )
+
+    def test_index_missing_digest_headers_uses_local_hash_and_parent_descriptor(self):
+        reference = verify_base_manifests.IMAGE_REFERENCES[0]
+        root = f"https://{reference['registry']}/v2/{reference['repository']}/manifests/"
+        child_type = "application/vnd.oci.image.manifest.v1+json"
+        index_type = "application/vnd.oci.image.index.v1+json"
+        child_value = {
+            "schemaVersion": 2,
+            "mediaType": child_type,
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": "sha256:" + "a" * 64, "size": 1},
+            "layers": [],
+        }
+        child_body = json.dumps(child_value, separators=(",", ":")).encode()
+        child_digest = "sha256:" + hashlib.sha256(child_body).hexdigest()
+        index_value = {
+            "schemaVersion": 2,
+            "mediaType": index_type,
+            "manifests": [
+                {
+                    "mediaType": child_type,
+                    "digest": child_digest,
+                    "size": len(child_body),
+                    "platform": {"os": "linux", "architecture": "amd64"},
+                }
+            ],
+        }
+
+        for missing in ("tag", "child"):
+            with self.subTest(missing_header=missing):
+                token_response, _ = _json_response(
+                    {"token": "synthetic"}, "application/json", url=reference["token_url"]
+                )
+                index_response, index_body = _json_response(
+                    index_value,
+                    index_type,
+                    url=root + reference["tag"],
+                    digest_header=missing != "tag",
+                )
+                child_response = _FakeResponse(
+                    child_body,
+                    headers={"Content-Type": child_type}
+                    if missing == "child"
+                    else {
+                        "Content-Type": child_type,
+                        "Docker-Content-Digest": child_digest,
+                    },
+                    url=root + child_digest,
+                )
+                queued = [token_response, index_response, child_response]
+
+                def fake_open(request, timeout):
+                    response = queued.pop(0)
+                    response.url = request.full_url
+                    return response
+
+                with _use_synthetic_transport(fake_open):
+                    result = verify_base_manifests._resolve_one(reference)
+                self.assertEqual(result["resolution_kind"], "index")
+                self.assertEqual(result["tag_response"]["digest"], "sha256:" + hashlib.sha256(index_body).hexdigest())
+                self.assertEqual(result["platform_manifest"]["digest"], child_digest)
+                self.assertEqual(
+                    result["tag_response"]["digest_evidence"]["registry_header"],
+                    {"present": missing != "tag", "value": "sha256:" + hashlib.sha256(index_body).hexdigest() if missing != "tag" else None, "verified": missing != "tag"},
+                )
+                self.assertEqual(
+                    result["platform_manifest"]["digest_evidence"]["registry_header"]["present"],
+                    missing != "child",
+                )
+                self.assertEqual(
+                    result["platform_manifest"]["digest_evidence"]["parent_descriptor"],
+                    {"compared": True, "expected_digest": child_digest, "passed": True},
+                )
+
+    def test_index_child_without_header_still_must_match_parent_descriptor(self):
+        reference = verify_base_manifests.IMAGE_REFERENCES[0]
+        root = f"https://{reference['registry']}/v2/{reference['repository']}/manifests/"
+        child_type = "application/vnd.oci.image.manifest.v1+json"
+        index_type = "application/vnd.oci.image.index.v1+json"
+        child_body = json.dumps(
+            {"schemaVersion": 2, "mediaType": child_type, "config": {}, "layers": []},
+            separators=(",", ":"),
+        ).encode()
+        child_response = _FakeResponse(
+            child_body,
+            headers={"Content-Type": child_type},
+            url=root + "manifests/child",
+        )
+        index_value = {
+            "schemaVersion": 2,
+            "mediaType": index_type,
+            "manifests": [
+                {
+                    "mediaType": child_type,
+                    "digest": "sha256:" + "f" * 64,
+                    "size": len(child_body),
+                    "platform": {"os": "linux", "architecture": "amd64"},
+                }
+            ],
+        }
+        token_response, _ = _json_response({"token": "synthetic"}, "application/json", url=reference["token_url"])
+        index_response, _ = _json_response(index_value, index_type, url=root + reference["tag"])
+        queue = [token_response, index_response, child_response]
+
+        def fake_open(request, timeout):
+            response = queue.pop(0)
+            response.url = request.full_url
+            return response
+
+        with (
+            _use_synthetic_transport(fake_open),
+            self.assertRaisesRegex(verify_base_manifests.ManifestVerificationError, "parent descriptor"),
+        ):
+            verify_base_manifests._resolve_one(reference)
+
+    def test_direct_manifest_without_digest_headers_performs_digest_lookup(self):
+        reference = verify_base_manifests.IMAGE_REFERENCES[0]
+        fixture = _direct_manifest_fixture(
+            reference,
+            manifest_digest_header=False,
+            digest_lookup_header=False,
+        )
+        with _use_synthetic_transport(fixture["open"]):
+            result = verify_base_manifests._resolve_one(reference)
+        self.assertEqual(
+            [request.full_url for request in fixture["requests"]],
+            [reference["token_url"], fixture["tag_url"], fixture["digest_url"], fixture["blob_url"]],
+        )
+        self.assertEqual(result["tag_response"]["digest_evidence"]["calculated_digest"], fixture["tag_digest"])
+        self.assertEqual(
+            result["tag_response"]["digest_evidence"]["registry_header"],
+            {"present": False, "value": None, "verified": False},
+        )
+        lookup = result["direct_digest_lookup"]
+        self.assertEqual(lookup["requested_digest"], fixture["tag_digest"])
+        self.assertIs(lookup["matches_requested_digest"], True)
+        self.assertFalse(lookup["digest_evidence"]["registry_header"]["present"])
+        self.assertEqual(result["platform_manifest"]["digest"], fixture["tag_digest"])
+        self.assertFalse(any("/layers/" in request.full_url for request in fixture["requests"]))
+
+        image_records = _synthetic_verification_report()["images"]
+        evaluator = image_records["Python evaluator"]
+        evaluator_result = {
+            "name": "Python evaluator",
+            "registry": evaluator["registry"],
+            "repository": evaluator["repository"],
+            "tag": evaluator["tag"],
+            "reference": evaluator["configured_reference"],
+            "canonical_reference": evaluator["canonical_reference"],
+            "resolution_kind": evaluator["resolution_kind"],
+            "tag_response": evaluator["tag_response"],
+            "platform_manifest": evaluator["platform_manifest"],
+            "direct_digest_lookup": evaluator["direct_digest_lookup"],
+            "platform": evaluator["platform"],
+            "platform_evidence_source": evaluator["platform_evidence_source"],
+            "config_blob": evaluator["config_blob"],
+            "status": "VERIFIED",
+        }
+        document = verify_base_manifests._verified_document(
+            [result, evaluator_result], WORKFLOW_RUN_ID, WORKFLOW_RUN_ATTEMPT
+        )
+        self.assertEqual(
+            prepare_contexts.verified_base_images(
+                document,
+                expected_run_id=WORKFLOW_RUN_ID,
+                expected_run_attempt=WORKFLOW_RUN_ATTEMPT,
+            )["serving"],
+            f"{reference['configured_reference']}@{fixture['tag_digest']}",
+        )
+
+    def test_direct_digest_lookup_rejects_changed_bytes_and_media_types(self):
+        reference = verify_base_manifests.IMAGE_REFERENCES[0]
+        changed_body = b" " + _direct_manifest_fixture(reference)["tag_bytes"]
+        cases = (
+            (
+                "changed bytes",
+                {"digest_lookup_body": changed_body},
+                "digest lookup response bytes differ",
+            ),
+            (
+                "unsupported HTTP media type",
+                {"digest_lookup_response_media": "text/plain"},
+                "unexpected registry response media type",
+            ),
+            (
+                "different JSON media type",
+                {"digest_lookup_document_media": "application/vnd.docker.distribution.manifest.v2+json"},
+                "digest lookup media type differs",
+            ),
+        )
+        for label, options, message in cases:
+            with self.subTest(case=label):
+                fixture = _direct_manifest_fixture(reference, **options)
+                with (
+                    _use_synthetic_transport(fixture["open"]),
+                    self.assertRaisesRegex(verify_base_manifests.ManifestVerificationError, message),
+                ):
+                    verify_base_manifests._resolve_one(reference)
+
+    def test_manifest_digest_header_is_optional_but_strict_when_present(self):
+        reference = verify_base_manifests.IMAGE_REFERENCES[0]
+        valid = _direct_manifest_fixture(reference, manifest_digest_header=False)
+        matching_header = _HeaderValues(
+            {"Content-Type": "application/vnd.oci.image.manifest.v1+json", "Docker-Content-Digest": [valid["tag_digest"]]}
+        )
+        valid["tag_response"].headers = matching_header
+        with _use_synthetic_transport(valid["open"]):
+            result = verify_base_manifests._resolve_one(reference)
+        self.assertEqual(
+            result["tag_response"]["digest_evidence"]["registry_header"],
+            {"present": True, "value": valid["tag_digest"], "verified": True},
+        )
+
+        cases = (
+            ("malformed", ["sha256:not-a-digest"], "malformed Docker-Content-Digest"),
+            ("mismatching", ["sha256:" + "f" * 64], "does not match manifest bytes"),
+            ("duplicate identical", [valid["tag_digest"], valid["tag_digest"]], "multiple Docker-Content-Digest"),
+            (
+                "duplicate conflicting",
+                [valid["tag_digest"], "sha256:" + "f" * 64],
+                "multiple Docker-Content-Digest",
+            ),
+        )
+        for label, values, message in cases:
+            with self.subTest(case=label):
+                fixture = _direct_manifest_fixture(reference, manifest_digest_header=False)
+                fixture["tag_response"].headers = _HeaderValues(
+                    {"Content-Type": "application/vnd.oci.image.manifest.v1+json", "Docker-Content-Digest": values}
+                )
+                with (
+                    _use_synthetic_transport(fixture["open"]),
+                    self.assertRaisesRegex(verify_base_manifests.ManifestVerificationError, message),
+                ):
+                    verify_base_manifests._resolve_one(reference)
 
     def test_direct_manifest_invalid_config_and_manifest_evidence_fails_closed(self):
         reference = verify_base_manifests.IMAGE_REFERENCES[0]
@@ -1419,7 +1794,7 @@ class ImageBuildPipelineTests(unittest.TestCase):
                     self.assertFalse(output_path.exists())
                     self.assertFalse(output_root.exists())
 
-    def test_evidence_schema_version_requires_exact_v11_string(self):
+    def test_evidence_schema_version_requires_exact_v12_string(self):
         valid = _synthetic_verification_report()
         self.assertEqual(
             prepare_contexts.verified_base_images(
@@ -1430,10 +1805,10 @@ class ImageBuildPipelineTests(unittest.TestCase):
             f"public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0@{SERVER_DIGEST}",
         )
         for label, schema_version in (
-            ("number 1.1", 1.1),
+            ("number 1.2", 1.2),
             ("boolean", True),
-            ("old string", "msa.base-image-verification/1.0"),
-            ("unsupported string", "msa.base-image-verification/1.2"),
+            ("old string", "msa.base-image-verification/1.1"),
+            ("unsupported string", "msa.base-image-verification/1.3"),
         ):
             with self.subTest(case=label), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
@@ -1523,7 +1898,7 @@ class ImageBuildPipelineTests(unittest.TestCase):
         limit = verify_base_manifests.MAX_METADATA_RESPONSE_BYTES
         for label, options, expected_requests in (
             ("oversized descriptor", {"config_body": b"x", "config_size": limit + 1}, 2),
-            ("oversized stream", {"config_body": b"x" * (limit + 10), "config_size": limit}, 3),
+            ("oversized stream", {"config_body": b"x" * (limit + 10), "config_size": limit}, 4),
         ):
             with self.subTest(case=label):
                 fixture = _direct_manifest_fixture(reference, config_content_length=False, **options)
