@@ -1,0 +1,8 @@
+**
+!Containerfile
+!.dockerignore
+!msa_exec.py
+!requirements.lock
+!run_baseline_a.py
+!minimum_safe_action/
+!minimum_safe_action/*.py

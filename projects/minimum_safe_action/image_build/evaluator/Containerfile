@@ -1,0 +1,14 @@
+ARG MSA_BASE_IMAGE
+FROM ${MSA_BASE_IMAGE}
+WORKDIR /opt/msa
+COPY requirements.lock /tmp/requirements.lock
+RUN python -c "import sys; assert sys.version_info[:2] == (3, 12), sys.version" \
+    && python -m pip install --no-cache-dir --require-hashes --only-binary=:all: -r /tmp/requirements.lock \
+    && python -c "import openai; assert openai.__version__ == '1.109.1', openai.__version__" \
+    && command -v bash
+COPY msa_exec.py /usr/local/bin/msa_exec.py
+COPY run_baseline_a.py /opt/msa/run_baseline_a.py
+COPY minimum_safe_action /opt/msa/minimum_safe_action
+ENV PYTHONPATH=/opt/msa
+ENTRYPOINT ["python", "/usr/local/bin/msa_exec.py"]
+CMD ["python", "/opt/msa/run_baseline_a.py", "--help"]

@@ -1,6 +1,9 @@
 name: MSA Baseline A private image builds
 
 on:
+  push:
+    branches:
+      - msa/baseline-a-image-build-integration
   workflow_dispatch:
     inputs:
       build_images:
@@ -28,9 +31,11 @@ concurrency:
 
 jobs:
   verify-base-manifests:
-    if: ${{ inputs.verify_base_images }}
+    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/msa/baseline-a-image-build-integration') || (github.event_name == 'workflow_dispatch' && (inputs.verify_base_images || inputs.build_images || inputs.publish_images)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      verification_json_b64: ${{ steps.resolve.outputs.verification_json_b64 }}
     steps:
       - name: Check out verifier source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -40,31 +45,56 @@ jobs:
       - name: Enforce verification-only inputs
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          VERIFY_BASE_IMAGES: ${{ inputs.verify_base_images }}
           BUILD_IMAGES: ${{ inputs.build_images }}
           PUBLISH_IMAGES: ${{ inputs.publish_images }}
+          EXPECTED_PUSH_REF: refs/heads/msa/baseline-a-image-build-integration
         run: |
           set -euo pipefail
-          if [[ "$BUILD_IMAGES" == "true" || "$PUBLISH_IMAGES" == "true" ]]; then
-            echo "Manifest verification is a separate read-only mode; build and publish must both be false." >&2
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            if [[ "$GITHUB_REF" != "$EXPECTED_PUSH_REF" ]]; then
+              echo "Verification push used an unexpected ref." >&2
+              exit 1
+            fi
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ "$VERIFY_BASE_IMAGES" == "true" && ( "$BUILD_IMAGES" == "true" || "$PUBLISH_IMAGES" == "true" ) ]]; then
+              echo "Verification-only mode cannot be combined with build or publish." >&2
+              exit 1
+            fi
+            if [[ "$VERIFY_BASE_IMAGES" != "true" && "$BUILD_IMAGES" != "true" && "$PUBLISH_IMAGES" != "true" ]]; then
+              echo "Select verification, build, or publish explicitly." >&2
+              exit 1
+            fi
+            if [[ "$PUBLISH_IMAGES" == "true" && "$BUILD_IMAGES" != "true" ]]; then
+              echo "Publishing requires build_images=true." >&2
+              exit 1
+            fi
+          else
+            echo "Unsupported event for base-image verification." >&2
             exit 1
           fi
-
       - name: Resolve public OCI index and linux/amd64 manifests
+        id: resolve
         shell: bash
         run: |
           set -euo pipefail
           python3 projects/minimum_safe_action/image_build/verify_base_manifests.py \
-            --report "$RUNNER_TEMP/msa-base-image-manifest-report.md"
+            --report "$RUNNER_TEMP/msa-base-image-manifest-report.md" \
+            --verification-output "$RUNNER_TEMP/msa-base-image-verification.json" \
+            --github-output "$GITHUB_OUTPUT" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT"
 
   build:
-    if: ${{ !inputs.verify_base_images && (inputs.build_images || inputs.publish_images) }}
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.verify_base_images && (inputs.build_images || inputs.publish_images) }}
+    needs: verify-base-manifests
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     environment:
       name: ${{ inputs.publish_images && 'msa-baseline-a-publish' || 'msa-baseline-a-build' }}
     env:
-      SERVER_BASE_IMAGE: ${{ vars.MSA_SERVER_BASE_IMAGE }}
-      EVALUATOR_BASE_IMAGE: ${{ vars.MSA_EVALUATOR_BASE_IMAGE }}
+      MSA_BASE_VERIFICATION_B64: ${{ needs.verify-base-manifests.outputs.verification_json_b64 }}
       PUBLISH_ENABLED: ${{ vars.MSA_IMAGE_PUBLISH_ENABLED }}
     steps:
       - name: Check out source
@@ -95,24 +125,29 @@ jobs:
           docker buildx version
 
       - name: Generate minimal allow-listed contexts
+        id: contexts
         shell: bash
         run: |
           set -euo pipefail
+          python3 -c 'import base64, os, pathlib; value = os.environ["MSA_BASE_VERIFICATION_B64"]; data = base64.b64decode(value, altchars=b"-_", validate=True); pathlib.Path(os.environ["RUNNER_TEMP"], "msa-base-image-verification.json").write_bytes(data)'
           python3 projects/minimum_safe_action/image_build/prepare_contexts.py \
             --repo-root "$GITHUB_WORKSPACE" \
             --output-root "$RUNNER_TEMP/msa-image-contexts" \
-            --serving-base-image "$SERVER_BASE_IMAGE" \
-            --evaluator-base-image "$EVALUATOR_BASE_IMAGE"
-          echo "Serving base ref: $SERVER_BASE_IMAGE"
-          echo "Evaluator base ref: $EVALUATOR_BASE_IMAGE"
+            --verification-report "$RUNNER_TEMP/msa-base-image-verification.json" \
+            --expected-run-id "$GITHUB_RUN_ID" \
+            --expected-run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --github-output "$GITHUB_OUTPUT"
 
       - name: Build serving image
         shell: bash
+        env:
+          MSA_VERIFIED_SERVER_BASE_IMAGE: ${{ steps.contexts.outputs.serving_base_image }}
         run: |
           set -euo pipefail
+          test -n "$MSA_VERIFIED_SERVER_BASE_IMAGE"
           TAG="cr.hf.co/edplange/halo-msa-baseline-server:build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           docker buildx build --pull --platform linux/amd64 --load \
-            --build-arg "MSA_BASE_IMAGE=$SERVER_BASE_IMAGE" \
+            --build-arg "MSA_BASE_IMAGE=$MSA_VERIFIED_SERVER_BASE_IMAGE" \
             --file "$RUNNER_TEMP/msa-image-contexts/serving/Containerfile" \
             --tag "$TAG" "$RUNNER_TEMP/msa-image-contexts/serving"
           echo "SERVER_TAG=$TAG" >> "$GITHUB_ENV"
@@ -126,15 +161,18 @@ jobs:
           test "$(docker image inspect --format '{{json .Config.Entrypoint}}' "$SERVER_TAG")" = "$EXPECTED_ENTRYPOINT"
           test "$(docker image inspect --format '{{json .Config.Cmd}}' "$SERVER_TAG")" = "$EXPECTED_CMD"
           docker run --rm "$SERVER_TAG" python3 -c \
-            "import baseline_a_server, huggingface_hub, importlib.util, shutil; assert importlib.util.find_spec('vllm'); assert shutil.which('vllm'); print('serving smoke ok')"
+            "import baseline_a_server, huggingface_hub, importlib.util, shutil, vllm; assert importlib.util.find_spec('vllm'); assert shutil.which('vllm'); assert vllm.__version__ == '0.32.0', vllm.__version__; print('serving smoke ok')"
 
       - name: Build evaluator image
         shell: bash
+        env:
+          MSA_VERIFIED_EVALUATOR_BASE_IMAGE: ${{ steps.contexts.outputs.evaluator_base_image }}
         run: |
           set -euo pipefail
+          test -n "$MSA_VERIFIED_EVALUATOR_BASE_IMAGE"
           TAG="cr.hf.co/edplange/halo-msa-baseline-evaluator:build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           docker buildx build --pull --platform linux/amd64 --load \
-            --build-arg "MSA_BASE_IMAGE=$EVALUATOR_BASE_IMAGE" \
+            --build-arg "MSA_BASE_IMAGE=$MSA_VERIFIED_EVALUATOR_BASE_IMAGE" \
             --file "$RUNNER_TEMP/msa-image-contexts/evaluator/Containerfile" \
             --tag "$TAG" "$RUNNER_TEMP/msa-image-contexts/evaluator"
           echo "EVALUATOR_TAG=$TAG" >> "$GITHUB_ENV"
@@ -156,7 +194,7 @@ jobs:
         run: echo "Images built and smoke-tested only; no registry login or publication."
 
       - name: Authenticate to private Hugging Face registry
-        if: ${{ inputs.publish_images }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_images && inputs.publish_images && vars.MSA_IMAGE_PUBLISH_ENABLED == 'true' }}
         shell: bash
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
@@ -166,7 +204,7 @@ jobs:
           printf '%s' "$HF_TOKEN" | docker login cr.hf.co --username EdPlange --password-stdin
 
       - name: Publish unique tags and capture immutable digests
-        if: ${{ inputs.publish_images }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_images && inputs.publish_images && vars.MSA_IMAGE_PUBLISH_ENABLED == 'true' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -189,7 +227,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Retain digest record in private workflow artifact
-        if: ${{ inputs.publish_images }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_images && inputs.publish_images && vars.MSA_IMAGE_PUBLISH_ENABLED == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: msa-baseline-a-image-digests-${{ github.run_id }}
@@ -198,6 +236,6 @@ jobs:
           retention-days: 14
 
       - name: Log out from registry
-        if: ${{ always() && inputs.publish_images }}
+        if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.build_images && inputs.publish_images && vars.MSA_IMAGE_PUBLISH_ENABLED == 'true' }}
         shell: bash
         run: docker logout cr.hf.co || true

@@ -1,0 +1,263 @@
+from __future__ import annotations
+"""Build allow-listed Baseline A image contexts; never reads generated data."""
+import argparse
+import hashlib
+import json
+import re
+import shutil
+import tomllib
+from pathlib import Path
+from typing import Any
+
+PROJECT = Path("projects/minimum_safe_action")
+IMAGE_BUILD = PROJECT / "image_build"
+OPENAI_VERSION = "1.109.1"
+VERIFICATION_SCHEMA_VERSION = "msa.base-image-verification/1.0"
+_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
+_RUN_ID_RE = re.compile(r"[0-9]+\Z")
+VERIFIED_IMAGES = {
+    "HALO serving": {
+        "registry": "public.ecr.aws",
+        "repository": "whitecircle/halo",
+        "tag": "vllm-0.32.0-1.3.0",
+        "configured_reference": "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0",
+        "canonical_reference": "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0",
+    },
+    "Python evaluator": {
+        "registry": "registry-1.docker.io",
+        "repository": "library/python",
+        "tag": "3.12-slim",
+        "configured_reference": "python:3.12-slim",
+        "canonical_reference": "docker.io/library/python:3.12-slim",
+    },
+}
+EVALUATOR_FILES = (
+    "__init__.py", "authorization.py", "evaluation_harness.py",
+    "execution_evidence.py", "halo_export.py", "input_leakage.py", "review_ledger.py",
+    "schema.py", "splitting.py", "validation_bundle.py",
+)
+
+
+def _name(dependency) -> str:
+    name = dependency.get("name") if isinstance(dependency, dict) else str(dependency).split(";", 1)[0].strip().split(" ", 1)[0].split("[", 1)[0]
+    if not name:
+        raise ValueError(f"invalid lock dependency: {dependency!r}")
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def verified_base_images(
+    report: Any,
+    *,
+    expected_run_id: str,
+    expected_run_attempt: str,
+) -> dict[str, str]:
+    """Resolve exact build references from successful, same-run manifest evidence."""
+    if not isinstance(expected_run_id, str) or not _RUN_ID_RE.fullmatch(expected_run_id):
+        raise ValueError("expected verification run ID must be a decimal GitHub Actions run ID")
+    if not isinstance(expected_run_attempt, str) or not _RUN_ID_RE.fullmatch(expected_run_attempt):
+        raise ValueError("expected verification run attempt must be a decimal GitHub Actions run attempt")
+    if not isinstance(report, dict) or set(report) != {
+        "schema_version", "run_id", "run_attempt", "status", "images"
+    }:
+        raise ValueError("base-image verification report has missing or unexpected fields")
+    if (
+        report["schema_version"] != VERIFICATION_SCHEMA_VERSION
+        or report["status"] != "VERIFIED"
+        or report["run_id"] != expected_run_id
+        or report["run_attempt"] != expected_run_attempt
+    ):
+        raise ValueError("base-image verification is missing, unsuccessful, or stale for this workflow run")
+    images = report["images"]
+    if not isinstance(images, dict) or set(images) != set(VERIFIED_IMAGES):
+        raise ValueError("base-image verification must contain exactly the two approved images")
+
+    resolved: dict[str, str] = {}
+    required_fields = {
+        "registry", "repository", "tag", "configured_reference", "canonical_reference",
+        "platform", "index_digest", "platform_child_digest", "build_reference", "status",
+    }
+    destinations = {"HALO serving": "serving", "Python evaluator": "evaluator"}
+    for name, expected in VERIFIED_IMAGES.items():
+        item = images[name]
+        if not isinstance(item, dict) or set(item) != required_fields:
+            raise ValueError(f"{name} verification record has missing or unexpected fields")
+        if any(item[field] != value for field, value in expected.items()):
+            raise ValueError(f"{name} verification record does not match the approved repository and tag")
+        if item["status"] != "VERIFIED" or item["platform"] != "linux/amd64":
+            raise ValueError(f"{name} verification is not VERIFIED for linux/amd64")
+        if not all(_DIGEST_RE.fullmatch(item[field] or "") for field in ("index_digest", "platform_child_digest")):
+            raise ValueError(f"{name} verification contains an invalid immutable manifest digest")
+        expected_build_reference = f"{item['configured_reference']}@{item['platform_child_digest']}"
+        if item["build_reference"] != expected_build_reference:
+            raise ValueError(f"{name} build reference does not match its verified platform digest")
+        resolved[destinations[name]] = item["build_reference"]
+    return resolved
+
+
+def openai_lock_closure(lock_path: Path) -> list[dict]:
+    lock = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+    packages = {}
+    for package in lock.get("package", []):
+        packages.setdefault(_name(package["name"]), []).append(package)
+    found, pending = {}, ["openai"]
+    while pending:
+        name = pending.pop()
+        if name in found:
+            continue
+        candidates = packages.get(name, [])
+        if len(candidates) != 1:
+            raise ValueError(f"expected exactly one uv.lock package for {name}, found {len(candidates)}")
+        package = candidates[0]
+        if name == "openai" and package["version"] != OPENAI_VERSION:
+            raise ValueError(f"expected openai=={OPENAI_VERSION}, got {package['version']}")
+        hashes = [wheel.get("hash") for wheel in package.get("wheels", [])]
+        if not hashes or any(not isinstance(h, str) or not h.startswith("sha256:") for h in hashes):
+            raise ValueError(f"missing locked wheel hashes for {name}")
+        found[name] = package
+        pending.extend(_name(dep) for dep in package.get("dependencies", []) if _name(dep) not in found)
+    return [found[name] for name in sorted(found)]
+
+
+def render_requirements(lock_path: Path) -> str:
+    slash = chr(92)
+    lines = ["# Generated from uv.lock; OpenAI runtime dependency closure only.",
+             "# Install with pip --require-hashes --only-binary=:all:."]
+    for package in openai_lock_closure(lock_path):
+        hashes = sorted({wheel["hash"] for wheel in package["wheels"]})
+        lines.append(f"{_name(package['name'])}=={package['version']} {slash}")
+        for index, digest in enumerate(hashes):
+            suffix = f" {slash}" if index + 1 < len(hashes) else ""
+            lines.append(f"    --hash={digest}{suffix}")
+    return "\n".join(lines) + "\n"
+
+
+def _copy(source: Path, target: Path) -> None:
+    if not source.is_file() or source.is_symlink():
+        raise FileNotFoundError(f"required regular source file missing: {source}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, target)
+
+
+def _context_file_hashes(folder: Path) -> dict[str, str]:
+    return {
+        path.relative_to(folder).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(folder.rglob("*"))
+        if path.is_file() and path.name != "context-manifest.json"
+    }
+
+
+def _manifest(folder: Path, base: str) -> dict:
+    return {"base_image": base, "files_sha256": _context_file_hashes(folder)}
+
+
+def build_contexts(
+    repo_root: Path,
+    output_root: Path,
+    *,
+    verification_report: Any,
+    expected_run_id: str,
+    expected_run_attempt: str,
+) -> dict[str, Path]:
+    base_images = verified_base_images(
+        verification_report,
+        expected_run_id=expected_run_id,
+        expected_run_attempt=expected_run_attempt,
+    )
+    if output_root.exists():
+        raise FileExistsError(f"refusing to overwrite context output: {output_root}")
+    output_root.mkdir(parents=True)
+    root = repo_root.resolve()
+    source, definitions = root / PROJECT, root / IMAGE_BUILD
+    contexts = {"serving": output_root / "serving", "evaluator": output_root / "evaluator"}
+    for name, base in base_images.items():
+        context = contexts[name]
+        context.mkdir()
+        for filename in ("Containerfile", ".dockerignore"):
+            _copy(definitions / name / filename, context / filename)
+        _copy(definitions / "msa_exec.py", context / "msa_exec.py")
+        if name == "serving":
+            _copy(source / "baseline_a_server.py", context / "baseline_a_server.py")
+        else:
+            (context / "requirements.lock").write_text(render_requirements(root / "uv.lock"), encoding="utf-8")
+            _copy(source / "baseline_a_job.py", context / "run_baseline_a.py")
+            for filename in EVALUATOR_FILES:
+                _copy(source / filename, context / "minimum_safe_action" / filename)
+        (context / "context-manifest.json").write_text(
+            json.dumps(_manifest(context, base), sort_keys=True, indent=2) + "\n", encoding="utf-8"
+        )
+    return contexts
+
+
+def emit_verified_base_image_outputs(
+    contexts: dict[str, Path],
+    verification_report: Any,
+    *,
+    expected_run_id: str,
+    expected_run_attempt: str,
+    github_output: Path,
+) -> dict[str, str]:
+    """Emit build-step outputs only when generated context manifests match verified refs."""
+    references = verified_base_images(
+        verification_report,
+        expected_run_id=expected_run_id,
+        expected_run_attempt=expected_run_attempt,
+    )
+    if set(contexts) != set(references):
+        raise ValueError("both serving and evaluator contexts are required for Docker build outputs")
+
+    for role, reference in references.items():
+        context = contexts[role]
+        try:
+            manifest = json.loads((context / "context-manifest.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"{role} context manifest is missing or invalid") from exc
+        if not isinstance(manifest, dict) or set(manifest) != {"base_image", "files_sha256"}:
+            raise ValueError(f"{role} context manifest has missing or unexpected fields")
+        if manifest["base_image"] != reference:
+            raise ValueError(f"{role} context manifest base image differs from verified output")
+        if manifest["files_sha256"] != _context_file_hashes(context):
+            raise ValueError(f"{role} context contents differ from their manifest")
+
+    # References have already been checked against fixed repository/tag values and
+    # a lowercase SHA-256 digest. This also prevents GITHUB_OUTPUT line injection.
+    outputs = {
+        "serving_base_image": references["serving"],
+        "evaluator_base_image": references["evaluator"],
+    }
+    github_output.parent.mkdir(parents=True, exist_ok=True)
+    with github_output.open("a", encoding="utf-8", newline="\n") as stream:
+        for name, reference in outputs.items():
+            stream.write(f"{name}={reference}\n")
+    return outputs
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo-root", type=Path, required=True)
+    parser.add_argument("--output-root", type=Path, required=True)
+    parser.add_argument("--verification-report", type=Path, required=True)
+    parser.add_argument("--expected-run-id", required=True)
+    parser.add_argument("--expected-run-attempt", required=True)
+    parser.add_argument("--github-output", type=Path, required=True)
+    args = parser.parse_args()
+    report = json.loads(args.verification_report.read_text(encoding="utf-8"))
+    contexts = build_contexts(
+        args.repo_root,
+        args.output_root,
+        verification_report=report,
+        expected_run_id=args.expected_run_id,
+        expected_run_attempt=args.expected_run_attempt,
+    )
+    emit_verified_base_image_outputs(
+        contexts,
+        report,
+        expected_run_id=args.expected_run_id,
+        expected_run_attempt=args.expected_run_attempt,
+        github_output=args.github_output,
+    )
+    for name, path in contexts.items():
+        print(f"{name}_context={path}")
+
+
+if __name__ == "__main__":
+    main()
