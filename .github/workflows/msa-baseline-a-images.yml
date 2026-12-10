@@ -1,0 +1,203 @@
+name: MSA Baseline A private image builds
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_images:
+        description: Build and smoke-test from reviewed immutable base digests
+        type: boolean
+        required: true
+        default: false
+      publish_images:
+        description: Publish smoke-tested images to the approved private Container Repos
+        type: boolean
+        required: true
+        default: false
+      verify_base_images:
+        description: Verify public base-image OCI manifests only; no builds or image pulls
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: msa-baseline-a-image-build
+  cancel-in-progress: false
+
+jobs:
+  verify-base-manifests:
+    if: ${{ inputs.verify_base_images }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out verifier source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Enforce verification-only inputs
+        shell: bash
+        env:
+          BUILD_IMAGES: ${{ inputs.build_images }}
+          PUBLISH_IMAGES: ${{ inputs.publish_images }}
+        run: |
+          set -euo pipefail
+          if [[ "$BUILD_IMAGES" == "true" || "$PUBLISH_IMAGES" == "true" ]]; then
+            echo "Manifest verification is a separate read-only mode; build and publish must both be false." >&2
+            exit 1
+          fi
+
+      - name: Resolve public OCI index and linux/amd64 manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 projects/minimum_safe_action/image_build/verify_base_manifests.py \
+            --report "$RUNNER_TEMP/msa-base-image-manifest-report.md"
+
+  build:
+    if: ${{ !inputs.verify_base_images && (inputs.build_images || inputs.publish_images) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment:
+      name: ${{ inputs.publish_images && 'msa-baseline-a-publish' || 'msa-baseline-a-build' }}
+    env:
+      SERVER_BASE_IMAGE: ${{ vars.MSA_SERVER_BASE_IMAGE }}
+      EVALUATOR_BASE_IMAGE: ${{ vars.MSA_EVALUATOR_BASE_IMAGE }}
+      PUBLISH_ENABLED: ${{ vars.MSA_IMAGE_PUBLISH_ENABLED }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Check workflow gates
+        shell: bash
+        env:
+          BUILD_IMAGES: ${{ inputs.build_images }}
+          PUBLISH_IMAGES: ${{ inputs.publish_images }}
+        run: |
+          set -euo pipefail
+          if [[ "$PUBLISH_IMAGES" == "true" && "$BUILD_IMAGES" != "true" ]]; then
+            echo "Publishing requires build_images=true." >&2
+            exit 1
+          fi
+          if [[ "$BUILD_IMAGES" != "true" ]]; then
+            echo "No image build was authorized." >&2
+            exit 1
+          fi
+          if [[ "$PUBLISH_IMAGES" == "true" && "$PUBLISH_ENABLED" != "true" ]]; then
+            echo "Publishing is disabled; MSA_IMAGE_PUBLISH_ENABLED must be explicitly true." >&2
+            exit 1
+          fi
+          python3 --version
+          docker buildx version
+
+      - name: Generate minimal allow-listed contexts
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 projects/minimum_safe_action/image_build/prepare_contexts.py \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --output-root "$RUNNER_TEMP/msa-image-contexts" \
+            --serving-base-image "$SERVER_BASE_IMAGE" \
+            --evaluator-base-image "$EVALUATOR_BASE_IMAGE"
+          echo "Serving base ref: $SERVER_BASE_IMAGE"
+          echo "Evaluator base ref: $EVALUATOR_BASE_IMAGE"
+
+      - name: Build serving image
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="cr.hf.co/edplange/halo-msa-baseline-server:build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker buildx build --pull --platform linux/amd64 --load \
+            --build-arg "MSA_BASE_IMAGE=$SERVER_BASE_IMAGE" \
+            --file "$RUNNER_TEMP/msa-image-contexts/serving/Containerfile" \
+            --tag "$TAG" "$RUNNER_TEMP/msa-image-contexts/serving"
+          echo "SERVER_TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: Verify serving OCI config and smoke-test imports/forwarding
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXPECTED_ENTRYPOINT='["python3","/usr/local/bin/msa_exec.py"]'
+          EXPECTED_CMD='["python3","/opt/msa/baseline_a_server.py"]'
+          test "$(docker image inspect --format '{{json .Config.Entrypoint}}' "$SERVER_TAG")" = "$EXPECTED_ENTRYPOINT"
+          test "$(docker image inspect --format '{{json .Config.Cmd}}' "$SERVER_TAG")" = "$EXPECTED_CMD"
+          docker run --rm "$SERVER_TAG" python3 -c \
+            "import baseline_a_server, huggingface_hub, importlib.util, shutil; assert importlib.util.find_spec('vllm'); assert shutil.which('vllm'); print('serving smoke ok')"
+
+      - name: Build evaluator image
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="cr.hf.co/edplange/halo-msa-baseline-evaluator:build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker buildx build --pull --platform linux/amd64 --load \
+            --build-arg "MSA_BASE_IMAGE=$EVALUATOR_BASE_IMAGE" \
+            --file "$RUNNER_TEMP/msa-image-contexts/evaluator/Containerfile" \
+            --tag "$TAG" "$RUNNER_TEMP/msa-image-contexts/evaluator"
+          echo "EVALUATOR_TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: Verify evaluator OCI config and smoke-test runtime/command
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXPECTED_ENTRYPOINT='["python","/usr/local/bin/msa_exec.py"]'
+          EXPECTED_CMD='["python","/opt/msa/run_baseline_a.py","--help"]'
+          test "$(docker image inspect --format '{{json .Config.Entrypoint}}' "$EVALUATOR_TAG")" = "$EXPECTED_ENTRYPOINT"
+          test "$(docker image inspect --format '{{json .Config.Cmd}}' "$EVALUATOR_TAG")" = "$EXPECTED_CMD"
+          docker run --rm "$EVALUATOR_TAG" python -c \
+            "import sys, openai, minimum_safe_action; assert sys.version_info[:2] == (3,12); assert openai.__version__ == '1.109.1'; print('evaluator imports ok')"
+          docker run --rm "$EVALUATOR_TAG" bash -lc 'exec python /opt/msa/run_baseline_a.py --help'
+
+      - name: Build only; publishing remains disabled
+        if: ${{ !inputs.publish_images }}
+        run: echo "Images built and smoke-tested only; no registry login or publication."
+
+      - name: Authenticate to private Hugging Face registry
+        if: ${{ inputs.publish_images }}
+        shell: bash
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$HF_TOKEN"
+          printf '%s' "$HF_TOKEN" | docker login cr.hf.co --username EdPlange --password-stdin
+
+      - name: Publish unique tags and capture immutable digests
+        if: ${{ inputs.publish_images }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          SERVER_REPO="cr.hf.co/edplange/halo-msa-baseline-server"
+          EVALUATOR_REPO="cr.hf.co/edplange/halo-msa-baseline-evaluator"
+          docker push "$SERVER_TAG" | tee "$RUNNER_TEMP/server-push.log"
+          docker push "$EVALUATOR_TAG" | tee "$RUNNER_TEMP/evaluator-push.log"
+          SERVER_DIGEST="$(grep -Eo 'digest: sha256:[0-9a-f]{64}' "$RUNNER_TEMP/server-push.log" | tail -n1 | awk '{print $2}')"
+          EVALUATOR_DIGEST="$(grep -Eo 'digest: sha256:[0-9a-f]{64}' "$RUNNER_TEMP/evaluator-push.log" | tail -n1 | awk '{print $2}')"
+          [[ "$SERVER_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$EVALUATOR_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          {
+            echo "SERVER_IMAGE=$SERVER_REPO@$SERVER_DIGEST"
+            echo "EVALUATOR_IMAGE=$EVALUATOR_REPO@$EVALUATOR_DIGEST"
+          } > "$RUNNER_TEMP/image-digests.txt"
+          {
+            echo "## MSA Baseline A image digests"
+            echo "- Serving: $SERVER_REPO@$SERVER_DIGEST"
+            echo "- Evaluator: $EVALUATOR_REPO@$EVALUATOR_DIGEST"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Retain digest record in private workflow artifact
+        if: ${{ inputs.publish_images }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: msa-baseline-a-image-digests-${{ github.run_id }}
+          path: ${{ runner.temp }}/image-digests.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Log out from registry
+        if: ${{ always() && inputs.publish_images }}
+        shell: bash
+        run: docker logout cr.hf.co || true
