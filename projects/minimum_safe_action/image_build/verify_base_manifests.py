@@ -1,4 +1,5 @@
 """Read-only OCI manifest verification for the two approved MSA build bases."""
+
 from __future__ import annotations
 
 import argparse
@@ -11,12 +12,14 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-ACCEPT = ", ".join((
-    "application/vnd.oci.image.index.v1+json",
-    "application/vnd.docker.distribution.manifest.list.v2+json",
-    "application/vnd.oci.image.manifest.v1+json",
-    "application/vnd.docker.distribution.manifest.v2+json",
-))
+ACCEPT = ", ".join(
+    (
+        "application/vnd.oci.image.index.v1+json",
+        "application/vnd.docker.distribution.manifest.list.v2+json",
+        "application/vnd.oci.image.manifest.v1+json",
+        "application/vnd.docker.distribution.manifest.v2+json",
+    )
+)
 INDEX_TYPES = {
     "application/vnd.oci.image.index.v1+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",
@@ -60,10 +63,13 @@ IMAGE_REFERENCES = (
         "tag": "3.12-slim",
         "configured_reference": "python:3.12-slim",
         "canonical_reference": "docker.io/library/python:3.12-slim",
-        "token_url": "https://auth.docker.io/token?" + urllib.parse.urlencode({
-            "service": "registry.docker.io",
-            "scope": "repository:library/python:pull",
-        }),
+        "token_url": "https://auth.docker.io/token?"
+        + urllib.parse.urlencode(
+            {
+                "service": "registry.docker.io",
+                "scope": "repository:library/python:pull",
+            }
+        ),
     },
 )
 
@@ -96,8 +102,7 @@ def _read_limited(response, *, limit: int = MAX_METADATA_RESPONSE_BYTES) -> byte
         content_lengths = get_all("Content-Length") or []
     else:
         content_lengths = [
-            value for name, value in headers.items()
-            if isinstance(name, str) and name.lower() == "content-length"
+            value for name, value in headers.items() if isinstance(name, str) and name.lower() == "content-length"
         ]
     if len(content_lengths) > 1:
         raise ManifestVerificationError("registry returned multiple Content-Length headers")
@@ -107,8 +112,9 @@ def _read_limited(response, *, limit: int = MAX_METADATA_RESPONSE_BYTES) -> byte
             raise ManifestVerificationError("registry returned an invalid Content-Length")
         normalized_length = content_length.strip().lstrip("0") or "0"
         limit_text = str(limit)
-        if (len(normalized_length) > len(limit_text)
-                or (len(normalized_length) == len(limit_text) and normalized_length > limit_text)):
+        if len(normalized_length) > len(limit_text) or (
+            len(normalized_length) == len(limit_text) and normalized_length > limit_text
+        ):
             raise ManifestVerificationError("registry response exceeds the metadata size limit")
 
     body = bytearray()
@@ -172,7 +178,8 @@ def _fetch_json(
 
 def _resolve_one(reference: dict) -> dict:
     token_body, _, _, _ = _fetch_json(
-        reference["token_url"], {"Accept": "application/json"},
+        reference["token_url"],
+        {"Accept": "application/json"},
         expected_media_types={"application/json"},
     )
     token = token_body.get("token") or token_body.get("access_token")
@@ -185,7 +192,9 @@ def _resolve_one(reference: dict) -> dict:
     registry_root = f"https://{registry}/v2/{repository}/manifests/"
     auth = {"Authorization": "Bearer " + token, "Accept": ACCEPT}
     index, index_media, index_header, index_raw = _fetch_json(
-        registry_root + tag, auth, expected_media_types=INDEX_TYPES | MANIFEST_TYPES,
+        registry_root + tag,
+        auth,
+        expected_media_types=INDEX_TYPES | MANIFEST_TYPES,
     )
     if index_media not in INDEX_TYPES or index.get("mediaType") not in INDEX_TYPES:
         raise ManifestVerificationError("tag response is not an OCI index or Docker manifest list")
@@ -210,8 +219,7 @@ def _resolve_one(reference: dict) -> dict:
     amd64 = []
     for descriptor in index["manifests"]:
         platform = descriptor.get("platform") or {}
-        if (platform.get("os") == "linux" and platform.get("architecture") == "amd64"
-                and not platform.get("variant")):
+        if platform.get("os") == "linux" and platform.get("architecture") == "amd64" and not platform.get("variant"):
             amd64.append(descriptor)
     if len(amd64) != 1:
         raise ManifestVerificationError(f"expected exactly one linux/amd64 descriptor, found {len(amd64)}")
@@ -224,7 +232,9 @@ def _resolve_one(reference: dict) -> dict:
         raise ManifestVerificationError("linux/amd64 descriptor has an unsupported image manifest media type")
 
     child, child_response_media, child_header, child_raw = _fetch_json(
-        registry_root + child_digest, auth, expected_media_types={child_media},
+        registry_root + child_digest,
+        auth,
+        expected_media_types={child_media},
     )
     resolved_child = _digest_header({"Docker-Content-Digest": child_header}, child_raw, child_digest)
     if child_response_media != child_media or child.get("mediaType") != child_media:
@@ -270,8 +280,12 @@ def _render_report(results: list[dict], timestamp: str) -> str:
         lines.append(f"- Status: **{result['status']}**")
         lines.append(f"- Exact configured reference: `{result['reference']}`")
         lines.append(f"- Canonical registry reference: `{result['canonical_reference']}`")
-        lines.append(f"- Registry/repository/tag: `{result['registry']}` / `{result['repository']}` / `{result['tag']}`")
-        lines.append(f"- Tag manifest request: `GET {result['tag_manifest_request']}` ({result.get('tag_response_status', 'not verified')})")
+        lines.append(
+            f"- Registry/repository/tag: `{result['registry']}` / `{result['repository']}` / `{result['tag']}`"
+        )
+        lines.append(
+            f"- Tag manifest request: `GET {result['tag_manifest_request']}` ({result.get('tag_response_status', 'not verified')})"
+        )
         if result.get("index_digest"):
             lines.append(f"- OCI index digest: `{result['index_digest']}`")
             lines.append(f"- Index media type: `{result['index_media_type']}`")
@@ -279,7 +293,9 @@ def _render_report(results: list[dict], timestamp: str) -> str:
             lines.append(f"- Index digest evidence: {result['index_digest_evidence']}.")
         if result.get("platform"):
             lines.append(f"- Platform descriptor: `{result['platform']}` ({result['platform_descriptor_media_type']})")
-            lines.append(f"- Child manifest request: `GET {result['platform_child_request']}` ({result['platform_child_response_status']})")
+            lines.append(
+                f"- Child manifest request: `GET {result['platform_child_request']}` ({result['platform_child_response_status']})"
+            )
             lines.append(f"- Platform child manifest digest: `{result['platform_child_digest']}`")
             lines.append(f"- Child manifest digest evidence: {result['platform_child_digest_evidence']}.")
             lines.append(f"- Child manifest media type: `{result['platform_child_media_type']}`")
@@ -295,17 +311,19 @@ def verify_references(timestamp: str | None = None) -> tuple[str, bool]:
         try:
             results.append(_resolve_one(reference))
         except Exception as exc:
-            results.append({
-                "name": reference["name"],
-                "registry": reference["registry"],
-                "repository": reference["repository"],
-                "tag": reference["tag"],
-                "reference": reference["configured_reference"],
-                "canonical_reference": reference["canonical_reference"],
-                "tag_manifest_request": f"https://{reference['registry']}/v2/{reference['repository']}/manifests/{reference['tag']}",
-                "status": "FAILED",
-                "error": f"{type(exc).__name__}: {exc}"[:500],
-            })
+            results.append(
+                {
+                    "name": reference["name"],
+                    "registry": reference["registry"],
+                    "repository": reference["repository"],
+                    "tag": reference["tag"],
+                    "reference": reference["configured_reference"],
+                    "canonical_reference": reference["canonical_reference"],
+                    "tag_manifest_request": f"https://{reference['registry']}/v2/{reference['repository']}/manifests/{reference['tag']}",
+                    "status": "FAILED",
+                    "error": f"{type(exc).__name__}: {exc}"[:500],
+                }
+            )
     report = _render_report(results, timestamp or datetime.now(timezone.utc).isoformat())
     return report, all(result["status"] == "VERIFIED" for result in results)
 

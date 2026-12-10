@@ -53,7 +53,7 @@ class _FakeResponse:
         if size is None or size < 0:
             size = len(self.body) - self.offset
         end = min(len(self.body), self.offset + size)
-        chunk = self.body[self.offset:end]
+        chunk = self.body[self.offset : end]
         self.offset = end
         self.bytes_delivered += len(chunk)
         return chunk
@@ -79,9 +79,12 @@ def _use_synthetic_transport(fake_open):
 class ImageBuildPipelineTests(unittest.TestCase):
     def test_only_approved_digest_qualified_base_repositories_are_accepted(self):
         self.assertEqual(prepare_contexts.validate_base_image(SERVER_BASE, prepare_contexts.SERVER_REPO), SERVER_BASE)
-        self.assertEqual(prepare_contexts.validate_base_image(EVALUATOR_BASE, prepare_contexts.EVALUATOR_REPO), EVALUATOR_BASE)
+        self.assertEqual(
+            prepare_contexts.validate_base_image(EVALUATOR_BASE, prepare_contexts.EVALUATOR_REPO), EVALUATOR_BASE
+        )
         for bad in (
-            "", "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0",
+            "",
+            "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0",
             "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.1@sha256:" + "a" * 64,
             "public.ecr.aws/whitecircle/other@sha256:" + "a" * 64,
             "evil.example/halo@sha256:" + "a" * 64,
@@ -103,23 +106,32 @@ class ImageBuildPipelineTests(unittest.TestCase):
     def test_temporary_contexts_are_allow_listed_and_data_free(self):
         with tempfile.TemporaryDirectory() as temporary:
             contexts = prepare_contexts.build_contexts(
-                REPO, Path(temporary) / "contexts", serving_base_image=SERVER_BASE,
+                REPO,
+                Path(temporary) / "contexts",
+                serving_base_image=SERVER_BASE,
                 evaluator_base_image=EVALUATOR_BASE,
             )
             serving, evaluator = contexts["serving"], contexts["evaluator"]
             serving_files = {p.relative_to(serving).as_posix() for p in serving.rglob("*") if p.is_file()}
             evaluator_files = {p.relative_to(evaluator).as_posix() for p in evaluator.rglob("*") if p.is_file()}
-            self.assertEqual(serving_files, {
-                "Containerfile", ".dockerignore", "msa_exec.py", "baseline_a_server.py", "context-manifest.json"
-            })
+            self.assertEqual(
+                serving_files,
+                {"Containerfile", ".dockerignore", "msa_exec.py", "baseline_a_server.py", "context-manifest.json"},
+            )
             expected = {
-                "Containerfile", ".dockerignore", "msa_exec.py", "requirements.lock",
-                "run_baseline_a.py", "context-manifest.json",
+                "Containerfile",
+                ".dockerignore",
+                "msa_exec.py",
+                "requirements.lock",
+                "run_baseline_a.py",
+                "context-manifest.json",
                 *{f"minimum_safe_action/{name}" for name in prepare_contexts.EVALUATOR_FILES},
             }
             self.assertEqual(evaluator_files, expected)
             forbidden = ("requests.jsonl", "records.jsonl", "annotations", "pilot_", "test_split", "safetensors")
-            self.assertFalse(any(any(term in path.lower() for term in forbidden) for path in serving_files | evaluator_files))
+            self.assertFalse(
+                any(any(term in path.lower() for term in forbidden) for path in serving_files | evaluator_files)
+            )
             manifest = json.loads((evaluator / "context-manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["base_image"], EVALUATOR_BASE)
             self.assertEqual(set(manifest["files_sha256"]), evaluator_files - {"context-manifest.json"})
@@ -135,6 +147,7 @@ class ImageBuildPipelineTests(unittest.TestCase):
     def test_both_allowlists_equal_the_transitive_runtime_import_closure(self):
         mounted = tuple(validation_bundle._CODE_PACKAGE_FILES)
         self.assertEqual(mounted, prepare_contexts.EVALUATOR_FILES)
+
         def imported_package_modules(filename):
             tree = ast.parse((PROJECT / filename).read_text(encoding="utf-8"))
             result = set()
@@ -173,20 +186,30 @@ class ImageBuildPipelineTests(unittest.TestCase):
                 (source / name).write_bytes((PROJECT / name).read_bytes())
             (source / "baseline_a_job.py").write_bytes((PROJECT / "baseline_a_job.py").read_bytes())
             (source / "baseline_a_server.py").write_text("# synthetic server wrapper\\n", encoding="utf-8")
-            for name in ("pilot_rows.jsonl", "annotations.jsonl", "evaluator_answers.jsonl", "heldout_rows.jsonl", "README.md"):
+            for name in (
+                "pilot_rows.jsonl",
+                "annotations.jsonl",
+                "evaluator_answers.jsonl",
+                "heldout_rows.jsonl",
+                "README.md",
+            ):
                 (source / name).write_text("synthetic decoy only\\n", encoding="utf-8")
             validation_bundle._copy_runtime_package(source, code, server)
             package = code / "minimum_safe_action"
-            self.assertEqual({p.name for p in package.iterdir() if p.is_file()}, set(validation_bundle._CODE_PACKAGE_FILES))
+            self.assertEqual(
+                {p.name for p in package.iterdir() if p.is_file()}, set(validation_bundle._CODE_PACKAGE_FILES)
+            )
             self.assertTrue((package / "execution_evidence.py").is_file())
             self.assertTrue((package / "splitting.py").is_file())
             self.assertFalse((package / "baseline_a_job.py").exists())
             self.assertTrue((code / "run_baseline_a.py").is_file())
             code_outputs = {p.name for p in code.rglob("*") if p.is_file()}
-            self.assertFalse(any(
-                any(term in name.lower() for term in ("pilot", "annotation", "answer", "heldout"))
-                for name in code_outputs
-            ))
+            self.assertFalse(
+                any(
+                    any(term in name.lower() for term in ("pilot", "annotation", "answer", "heldout"))
+                    for name in code_outputs
+                )
+            )
             result = subprocess.run(
                 [sys.executable, str(code / "run_baseline_a.py"), "--help"],
                 cwd=root,
@@ -201,7 +224,8 @@ class ImageBuildPipelineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             with self.assertRaisesRegex(ValueError, "immutable lowercase sha256"):
                 prepare_contexts.build_contexts(
-                    REPO, Path(temporary) / "bad",
+                    REPO,
+                    Path(temporary) / "bad",
                     serving_base_image="public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0@sha256:bad",
                     evaluator_base_image=EVALUATOR_BASE,
                 )
@@ -209,7 +233,10 @@ class ImageBuildPipelineTests(unittest.TestCase):
             existing.mkdir()
             with self.assertRaises(FileExistsError):
                 prepare_contexts.build_contexts(
-                    REPO, existing, serving_base_image=SERVER_BASE, evaluator_base_image=EVALUATOR_BASE,
+                    REPO,
+                    existing,
+                    serving_base_image=SERVER_BASE,
+                    evaluator_base_image=EVALUATOR_BASE,
                 )
 
     def test_entrypoint_exec_forwards_exact_argv_without_shell_reparsing(self):
@@ -260,49 +287,81 @@ class ImageBuildPipelineTests(unittest.TestCase):
         self.assertNotIn("records.jsonl", workflow)
         self.assertNotIn("safetensors", workflow)
 
-
     def test_manifest_verifier_checks_exact_registry_index_and_amd64_child(self):
         def response(body, media_type, digest=None):
             raw = json.dumps(body, separators=(",", ":")).encode()
             actual = "sha256:" + hashlib.sha256(raw).hexdigest()
+
             class FakeResponse:
                 status = 200
                 headers = {"Content-Type": media_type, "Docker-Content-Digest": digest or actual}
-                def __init__(self): self.offset = 0
-                def __enter__(self): return self
-                def __exit__(self, *args): return False
+
+                def __init__(self):
+                    self.offset = 0
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
                 def read(self, size=-1):
-                    if size < 0: size = len(raw) - self.offset
-                    chunk = raw[self.offset:self.offset + size]
+                    if size < 0:
+                        size = len(raw) - self.offset
+                    chunk = raw[self.offset : self.offset + size]
                     self.offset += len(chunk)
                     return chunk
-                def geturl(self): return getattr(self, "final_url", "https://public.ecr.aws")
+
+                def geturl(self):
+                    return getattr(self, "final_url", "https://public.ecr.aws")
+
             return FakeResponse(), actual
 
         for reference in verify_base_manifests.IMAGE_REFERENCES:
             with self.subTest(reference=reference["name"]):
                 current_registry_host = reference["registry"]
                 child_type = "application/vnd.oci.image.manifest.v1+json"
-                child_body = {"schemaVersion": 2, "mediaType": child_type,
-                              "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": "sha256:" + "a" * 64, "size": 1},
-                              "layers": []}
+                child_body = {
+                    "schemaVersion": 2,
+                    "mediaType": child_type,
+                    "config": {
+                        "mediaType": "application/vnd.oci.image.config.v1+json",
+                        "digest": "sha256:" + "a" * 64,
+                        "size": 1,
+                    },
+                    "layers": [],
+                }
                 child_response, child_digest = response(child_body, child_type)
                 index_type = "application/vnd.oci.image.index.v1+json"
-                index_body = {"schemaVersion": 2, "mediaType": index_type, "manifests": [
-                    {"mediaType": child_type, "digest": child_digest, "size": 1,
-                     "platform": {"os": "linux", "architecture": "amd64"}},
-                    {"mediaType": child_type, "digest": "sha256:" + "b" * 64, "size": 1,
-                     "platform": {"os": "linux", "architecture": "arm64", "variant": "v8"}},
-                ]}
+                index_body = {
+                    "schemaVersion": 2,
+                    "mediaType": index_type,
+                    "manifests": [
+                        {
+                            "mediaType": child_type,
+                            "digest": child_digest,
+                            "size": 1,
+                            "platform": {"os": "linux", "architecture": "amd64"},
+                        },
+                        {
+                            "mediaType": child_type,
+                            "digest": "sha256:" + "b" * 64,
+                            "size": 1,
+                            "platform": {"os": "linux", "architecture": "arm64", "variant": "v8"},
+                        },
+                    ],
+                }
                 index_response, index_digest = response(index_body, index_type)
                 token_body, _ = response({"token": "synthetic-secret-token"}, "application/json")
                 queued = [token_body, index_response, child_response]
                 requests = []
+
                 def fake_open(request, timeout):
                     requests.append(request)
                     item = queued.pop(0)
                     item.final_url = request.full_url
                     return item
+
                 with _use_synthetic_transport(fake_open):
                     result = verify_base_manifests._resolve_one(reference)
                 self.assertEqual(result["status"], "VERIFIED")
@@ -320,58 +379,108 @@ class ImageBuildPipelineTests(unittest.TestCase):
                 self.assertIn("SHA-256 of response bytes", report)
                 self.assertNotIn("synthetic-secret-token", report)
                 self.assertEqual(len(queued), 0)
-                self.assertTrue(requests[1].full_url.endswith(
-                    f"/v2/{reference['repository']}/manifests/{reference['tag']}"))
+                self.assertTrue(
+                    requests[1].full_url.endswith(f"/v2/{reference['repository']}/manifests/{reference['tag']}")
+                )
                 self.assertTrue(requests[2].full_url.endswith(f"/manifests/{child_digest}"))
 
     def test_manifest_verifier_rejects_missing_amd64_and_digest_mismatch(self):
         def response(body, media_type, digest_override=None, current_registry_host="public.ecr.aws"):
             raw = json.dumps(body, separators=(",", ":")).encode()
             digest = digest_override or ("sha256:" + hashlib.sha256(raw).hexdigest())
+
             class FakeResponse:
                 status = 200
                 headers = {"Content-Type": media_type, "Docker-Content-Digest": digest}
-                def __init__(self): self.offset = 0
-                def __enter__(self): return self
-                def __exit__(self, *args): return False
+
+                def __init__(self):
+                    self.offset = 0
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
                 def read(self, size=-1):
-                    if size < 0: size = len(raw) - self.offset
-                    chunk = raw[self.offset:self.offset + size]
+                    if size < 0:
+                        size = len(raw) - self.offset
+                    chunk = raw[self.offset : self.offset + size]
                     self.offset += len(chunk)
                     return chunk
-                def geturl(self): return getattr(self, "final_url", "https://public.ecr.aws")
+
+                def geturl(self):
+                    return getattr(self, "final_url", "https://public.ecr.aws")
+
             return FakeResponse()
 
         reference = verify_base_manifests.IMAGE_REFERENCES[0]
         token = response({"token": "synthetic"}, "application/json")
         index_type = "application/vnd.oci.image.index.v1+json"
-        no_amd64 = response({"schemaVersion": 2, "mediaType": index_type, "manifests": [
-            {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": "sha256:" + "1" * 64, "platform": {"os": "linux", "architecture": "arm64"}}
-        ]}, index_type)
+        no_amd64 = response(
+            {
+                "schemaVersion": 2,
+                "mediaType": index_type,
+                "manifests": [
+                    {
+                        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                        "digest": "sha256:" + "1" * 64,
+                        "platform": {"os": "linux", "architecture": "arm64"},
+                    }
+                ],
+            },
+            index_type,
+        )
         for queue, message in (([token, no_amd64], "linux/amd64 descriptor"),):
+
             def fake_open(request, timeout):
                 item = queue.pop(0)
                 item.final_url = request.full_url
                 return item
-            with _use_synthetic_transport(fake_open), self.assertRaisesRegex(verify_base_manifests.ManifestVerificationError, message):
+
+            with (
+                _use_synthetic_transport(fake_open),
+                self.assertRaisesRegex(verify_base_manifests.ManifestVerificationError, message),
+            ):
                 verify_base_manifests._resolve_one(reference)
 
-        bad_digest = response({"schemaVersion": 2, "mediaType": index_type, "manifests": []}, index_type, "sha256:" + "f" * 64)
+        bad_digest = response(
+            {"schemaVersion": 2, "mediaType": index_type, "manifests": []}, index_type, "sha256:" + "f" * 64
+        )
         queue = [response({"token": "synthetic"}, "application/json"), bad_digest]
+
         def fake_open_bad(request, timeout):
             item = queue.pop(0)
             item.final_url = request.full_url
             return item
-        with _use_synthetic_transport(fake_open_bad), self.assertRaisesRegex(verify_base_manifests.ManifestVerificationError, "does not match manifest bytes"):
+
+        with (
+            _use_synthetic_transport(fake_open_bad),
+            self.assertRaisesRegex(verify_base_manifests.ManifestVerificationError, "does not match manifest bytes"),
+        ):
             verify_base_manifests._resolve_one(reference)
 
-        mismatched_type = response({"schemaVersion": 2, "mediaType": "application/vnd.docker.distribution.manifest.list.v2+json", "manifests": []}, index_type)
+        mismatched_type = response(
+            {
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.docker.distribution.manifest.list.v2+json",
+                "manifests": [],
+            },
+            index_type,
+        )
         queue = [response({"token": "synthetic"}, "application/json"), mismatched_type]
+
         def fake_open_type(request, timeout):
             item = queue.pop(0)
             item.final_url = request.full_url
             return item
-        with _use_synthetic_transport(fake_open_type), self.assertRaisesRegex(verify_base_manifests.ManifestVerificationError, "disagrees with its JSON mediaType"):
+
+        with (
+            _use_synthetic_transport(fake_open_type),
+            self.assertRaisesRegex(
+                verify_base_manifests.ManifestVerificationError, "disagrees with its JSON mediaType"
+            ),
+        ):
             verify_base_manifests._resolve_one(reference)
 
     def test_verification_workflow_is_separate_and_never_builds_or_publishes(self):
@@ -384,26 +493,42 @@ class ImageBuildPipelineTests(unittest.TestCase):
         verify_job = workflow.split("  verify-base-manifests:", 1)[1].split("  build:", 1)[0]
         self.assertNotRegex(verify_job, r"(?m)^\s*docker\s+(?:build|pull|push|login)\b")
         self.assertNotIn("HF_TOKEN", verify_job)
-        self.assertIn('if: ${{ !inputs.verify_base_images && (inputs.build_images || inputs.publish_images) }}', workflow)
+        self.assertIn(
+            "if: ${{ !inputs.verify_base_images && (inputs.build_images || inputs.publish_images) }}", workflow
+        )
         self.assertEqual(workflow.count("default: false"), 3)
-
 
     def test_docker_manifest_list_and_child_manifest_verify(self):
         reference = verify_base_manifests.IMAGE_REFERENCES[0]
         token_url = reference["token_url"]
         root = f"https://{reference['registry']}/v2/{reference['repository']}/manifests/"
         child_type = "application/vnd.docker.distribution.manifest.v2+json"
-        child_value = {"schemaVersion": 2, "mediaType": child_type, "config": {"digest": "sha256:" + "a" * 64}, "layers": []}
+        child_value = {
+            "schemaVersion": 2,
+            "mediaType": child_type,
+            "config": {"digest": "sha256:" + "a" * 64},
+            "layers": [],
+        }
         child_response, child_bytes = _json_response(child_value, child_type, url=root + "child")
         child_digest = "sha256:" + hashlib.sha256(child_bytes).hexdigest()
         index_type = "application/vnd.docker.distribution.manifest.list.v2+json"
-        index_value = {"schemaVersion": 2, "mediaType": index_type, "manifests": [
-            {"mediaType": child_type, "digest": child_digest, "size": len(child_bytes), "platform": {"os": "linux", "architecture": "amd64"}},
-        ]}
+        index_value = {
+            "schemaVersion": 2,
+            "mediaType": index_type,
+            "manifests": [
+                {
+                    "mediaType": child_type,
+                    "digest": child_digest,
+                    "size": len(child_bytes),
+                    "platform": {"os": "linux", "architecture": "amd64"},
+                },
+            ],
+        }
         index_response, index_bytes = _json_response(index_value, index_type, url=root + reference["tag"])
         index_digest = "sha256:" + hashlib.sha256(index_bytes).hexdigest()
         token_response, _ = _json_response({"token": "synthetic"}, "application/json", url=token_url)
         queued = [token_response, index_response, child_response]
+
         def fake_open(request, timeout):
             response = queued.pop(0)
             response.url = request.full_url
@@ -432,7 +557,9 @@ class ImageBuildPipelineTests(unittest.TestCase):
         # the supplied redirect-following opener can contact either endpoint.
         with self.assertRaises(TypeError):
             verify_base_manifests._fetch_json(
-                original, {"Authorization": "synthetic-bearer"}, opener=redirect_following_opener,
+                original,
+                {"Authorization": "synthetic-bearer"},
+                opener=redirect_following_opener,
             )
         self.assertEqual(contacted, [])
         self.assertEqual(received_authorization, [])
@@ -441,14 +568,21 @@ class ImageBuildPipelineTests(unittest.TestCase):
         # Exercise the actual configured redirect policy directly: it declines the
         # redirect, so urllib's HTTPErrorProcessor terminates instead of opening target.
         request = verify_base_manifests.urllib.request.Request(
-            original, headers={"Authorization": "synthetic-bearer"},
+            original,
+            headers={"Authorization": "synthetic-bearer"},
         )
         handler = next(
-            h for h in verify_base_manifests._NO_REDIRECT_OPENER.handlers
+            h
+            for h in verify_base_manifests._NO_REDIRECT_OPENER.handlers
             if isinstance(h, verify_base_manifests._RejectRedirectHandler)
         )
         redirect_request = handler.redirect_request(
-            request, None, 302, "Found", {"Location": target}, target,
+            request,
+            None,
+            302,
+            "Found",
+            {"Location": target},
+            target,
         )
         self.assertIsNone(redirect_request)
         self.assertEqual(contacted, [])
@@ -456,6 +590,7 @@ class ImageBuildPipelineTests(unittest.TestCase):
     def test_http_errors_and_timeouts_fail_closed(self):
         def http_error(request, timeout):
             raise HTTPError(request.full_url, 503, "Unavailable", {}, None)
+
         with _use_synthetic_transport(http_error):
             report, success = verify_base_manifests.verify_references(timestamp="synthetic")
         self.assertFalse(success)
@@ -464,6 +599,7 @@ class ImageBuildPipelineTests(unittest.TestCase):
 
         def timeout(request, timeout):
             raise TimeoutError("synthetic timeout")
+
         with _use_synthetic_transport(timeout):
             report, success = verify_base_manifests.verify_references(timestamp="synthetic")
         self.assertFalse(success)
@@ -472,23 +608,34 @@ class ImageBuildPipelineTests(unittest.TestCase):
 
     def test_malformed_json_fails_closed(self):
         response = _FakeResponse(
-            b"{not-json", headers={"Content-Type": "application/json"},
+            b"{not-json",
+            headers={"Content-Type": "application/json"},
             url="https://public.ecr.aws/token/?service=public.ecr.aws",
         )
-        with _use_synthetic_transport(lambda request, timeout: response), self.assertRaisesRegex(verify_base_manifests.ManifestVerificationError, "not valid JSON"):
+        with (
+            _use_synthetic_transport(lambda request, timeout: response),
+            self.assertRaisesRegex(verify_base_manifests.ManifestVerificationError, "not valid JSON"),
+        ):
             verify_base_manifests._fetch_json(
-                response.url, {}, expected_media_types={"application/json"},
+                response.url,
+                {},
+                expected_media_types={"application/json"},
             )
 
     def test_oversized_content_length_is_rejected_before_reading(self):
         limit = verify_base_manifests.MAX_METADATA_RESPONSE_BYTES
         response = _FakeResponse(
-            b"{}", headers={"Content-Type": "application/json", "Content-Length": str(limit + 1)},
+            b"{}",
+            headers={"Content-Type": "application/json", "Content-Length": str(limit + 1)},
             url="https://public.ecr.aws/token/?service=public.ecr.aws",
         )
-        with _use_synthetic_transport(lambda request, timeout: response), self.assertRaisesRegex(verify_base_manifests.ManifestVerificationError, "exceeds the metadata size limit"):
+        with (
+            _use_synthetic_transport(lambda request, timeout: response),
+            self.assertRaisesRegex(verify_base_manifests.ManifestVerificationError, "exceeds the metadata size limit"),
+        ):
             verify_base_manifests._fetch_json(
-                response.url, {},
+                response.url,
+                {},
                 expected_media_types={"application/json"},
             )
         self.assertEqual(response.read_calls, 0)
@@ -501,12 +648,19 @@ class ImageBuildPipelineTests(unittest.TestCase):
                 if content_length is not None:
                     headers["Content-Length"] = content_length
                 response = _FakeResponse(
-                    b"x" * (limit + 100), headers=headers,
+                    b"x" * (limit + 100),
+                    headers=headers,
                     url="https://public.ecr.aws/token/?service=public.ecr.aws",
                 )
-                with _use_synthetic_transport(lambda request, timeout: response), self.assertRaisesRegex(verify_base_manifests.ManifestVerificationError, "exceeds the metadata size limit"):
+                with (
+                    _use_synthetic_transport(lambda request, timeout: response),
+                    self.assertRaisesRegex(
+                        verify_base_manifests.ManifestVerificationError, "exceeds the metadata size limit"
+                    ),
+                ):
                     verify_base_manifests._fetch_json(
-                        response.url, {},
+                        response.url,
+                        {},
                         expected_media_types={"application/json"},
                     )
                 self.assertLessEqual(response.bytes_delivered, limit + 1)
@@ -515,11 +669,15 @@ class ImageBuildPipelineTests(unittest.TestCase):
     def test_token_media_type_is_required_before_json_parsing(self):
         token_url = verify_base_manifests.IMAGE_REFERENCES[0]["token_url"]
         accepted = _FakeResponse(
-            b'{"token":"synthetic"}', headers={"Content-Type": "application/json; charset=utf-8"}, url=token_url,
+            b'{"token":"synthetic"}',
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            url=token_url,
         )
         with _use_synthetic_transport(lambda request, timeout: accepted):
             parsed, media, _, _ = verify_base_manifests._fetch_json(
-                token_url, {}, expected_media_types={"application/json"},
+                token_url,
+                {},
+                expected_media_types={"application/json"},
             )
         self.assertEqual(parsed["token"], "synthetic")
         self.assertEqual(media, "application/json")
@@ -527,9 +685,15 @@ class ImageBuildPipelineTests(unittest.TestCase):
             with self.subTest(media_type=media_type):
                 headers = {} if media_type is None else {"Content-Type": media_type}
                 rejected = _FakeResponse(b'{"token":"synthetic"}', headers=headers, url=token_url)
-                with _use_synthetic_transport(lambda request, timeout: rejected), self.assertRaisesRegex(verify_base_manifests.ManifestVerificationError, "unexpected registry response media type"):
+                with (
+                    _use_synthetic_transport(lambda request, timeout: rejected),
+                    self.assertRaisesRegex(
+                        verify_base_manifests.ManifestVerificationError, "unexpected registry response media type"
+                    ),
+                ):
                     verify_base_manifests._fetch_json(
-                        token_url, {},
+                        token_url,
+                        {},
                         expected_media_types={"application/json"},
                     )
                 self.assertEqual(rejected.read_calls, 0)
@@ -537,9 +701,15 @@ class ImageBuildPipelineTests(unittest.TestCase):
     def test_unexpected_manifest_media_type_fails_before_body_read(self):
         url = "https://public.ecr.aws/v2/whitecircle/halo/manifests/tag"
         response = _FakeResponse(b"{}", headers={"Content-Type": "text/html"}, url=url)
-        with _use_synthetic_transport(lambda request, timeout: response), self.assertRaisesRegex(verify_base_manifests.ManifestVerificationError, "unexpected registry response media type"):
+        with (
+            _use_synthetic_transport(lambda request, timeout: response),
+            self.assertRaisesRegex(
+                verify_base_manifests.ManifestVerificationError, "unexpected registry response media type"
+            ),
+        ):
             verify_base_manifests._fetch_json(
-                url, {},
+                url,
+                {},
                 expected_media_types=verify_base_manifests.INDEX_TYPES | verify_base_manifests.MANIFEST_TYPES,
             )
         self.assertEqual(response.read_calls, 0)
@@ -552,38 +722,68 @@ class ImageBuildPipelineTests(unittest.TestCase):
         child_body = json.dumps(child_value, separators=(",", ":")).encode()
         child_digest = "sha256:" + hashlib.sha256(child_body).hexdigest()
         index_type = "application/vnd.oci.image.index.v1+json"
-        index_value = {"schemaVersion": 2, "mediaType": index_type, "manifests": [
-            {"mediaType": child_type, "digest": child_digest, "size": len(child_body), "platform": {"os": "linux", "architecture": "amd64"}},
-        ]}
+        index_value = {
+            "schemaVersion": 2,
+            "mediaType": index_type,
+            "manifests": [
+                {
+                    "mediaType": child_type,
+                    "digest": child_digest,
+                    "size": len(child_body),
+                    "platform": {"os": "linux", "architecture": "amd64"},
+                },
+            ],
+        }
         index_response, _ = _json_response(index_value, index_type, url=root + reference["tag"])
         token_response, _ = _json_response({"token": "synthetic"}, "application/json", url=reference["token_url"])
-        bad_child = _FakeResponse(child_body, headers={
-            "Content-Type": child_type, "Docker-Content-Digest": "sha256:" + "f" * 64,
-        }, url=root + child_digest)
+        bad_child = _FakeResponse(
+            child_body,
+            headers={
+                "Content-Type": child_type,
+                "Docker-Content-Digest": "sha256:" + "f" * 64,
+            },
+            url=root + child_digest,
+        )
         queued = [token_response, index_response, bad_child]
+
         def fake_open(request, timeout):
             response = queued.pop(0)
             response.url = request.full_url
             return response
-        with _use_synthetic_transport(fake_open), self.assertRaisesRegex(verify_base_manifests.ManifestVerificationError, "does not match manifest bytes"):
+
+        with (
+            _use_synthetic_transport(fake_open),
+            self.assertRaisesRegex(verify_base_manifests.ManifestVerificationError, "does not match manifest bytes"),
+        ):
             verify_base_manifests._resolve_one(reference)
 
     def test_ambiguous_multiple_linux_amd64_descriptors_are_rejected(self):
         reference = verify_base_manifests.IMAGE_REFERENCES[0]
         root = f"https://{reference['registry']}/v2/{reference['repository']}/manifests/"
         manifest_type = "application/vnd.oci.image.manifest.v1+json"
-        descriptor = {"mediaType": manifest_type, "digest": "sha256:" + "a" * 64, "size": 1,
-                      "platform": {"os": "linux", "architecture": "amd64"}}
+        descriptor = {
+            "mediaType": manifest_type,
+            "digest": "sha256:" + "a" * 64,
+            "size": 1,
+            "platform": {"os": "linux", "architecture": "amd64"},
+        }
         index_type = "application/vnd.oci.image.index.v1+json"
         index_value = {"schemaVersion": 2, "mediaType": index_type, "manifests": [descriptor, dict(descriptor)]}
         token_response, _ = _json_response({"token": "synthetic"}, "application/json", url=reference["token_url"])
         index_response, _ = _json_response(index_value, index_type, url=root + reference["tag"])
         queued = [token_response, index_response]
+
         def fake_open(request, timeout):
             response = queued.pop(0)
             response.url = request.full_url
             return response
-        with _use_synthetic_transport(fake_open), self.assertRaisesRegex(verify_base_manifests.ManifestVerificationError, "expected exactly one linux/amd64 descriptor, found 2"):
+
+        with (
+            _use_synthetic_transport(fake_open),
+            self.assertRaisesRegex(
+                verify_base_manifests.ManifestVerificationError, "expected exactly one linux/amd64 descriptor, found 2"
+            ),
+        ):
             verify_base_manifests._resolve_one(reference)
         self.assertEqual(queued, [])
 
