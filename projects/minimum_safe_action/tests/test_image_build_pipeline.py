@@ -312,12 +312,17 @@ class _FakeResponse:
         self.read_calls = 0
         self.bytes_delivered = 0
         self.requested_sizes = []
+        self.closed = False
 
     def __enter__(self):
         return self
 
     def __exit__(self, *args):
+        self.close()
         return False
+
+    def close(self):
+        self.closed = True
 
     def geturl(self):
         return self.url
@@ -360,6 +365,128 @@ def _use_synthetic_transport(fake_open):
         "_open_response",
         side_effect=lambda request, *, timeout: fake_open(request, timeout),
     )
+
+
+def _config_redirect_fixture(
+    reference,
+    location,
+    *,
+    config_body=None,
+    config_digest=None,
+    config_size=None,
+    target_body=None,
+    target_status=200,
+    target_media_type="application/octet-stream",
+    target_location=None,
+    target_content_length=True,
+):
+    fixture = _direct_manifest_fixture(
+        reference,
+        config_body=config_body,
+        config_digest=config_digest,
+        config_size=config_size,
+    )
+    descriptor_body = fixture["config_body"]
+    target_body = descriptor_body if target_body is None else target_body
+    requests = []
+    initial_error_body = io.BytesIO(b"initial redirect body is private")
+    target_error_body = io.BytesIO(b"second response body is private")
+    target_response = None
+    calls = 0
+
+    def fake_open(request, timeout):
+        nonlocal calls, target_response
+        calls += 1
+        requests.append(request)
+        if calls <= 3:
+            return fixture["open"](request, timeout)
+        if calls == 4:
+            raise HTTPError(
+                request.full_url,
+                307,
+                "Temporary Redirect",
+                {"Location": location},
+                initial_error_body,
+            )
+        if calls == 5:
+            if target_status != 200:
+                raise HTTPError(
+                    request.full_url,
+                    target_status,
+                    "Synthetic target failure",
+                    {"Location": target_location} if target_location else {},
+                    target_error_body,
+                )
+            headers = {"Content-Type": target_media_type}
+            if target_content_length:
+                headers["Content-Length"] = str(len(target_body))
+            target_response = _FakeResponse(
+                target_body,
+                headers=headers,
+                status=target_status,
+                url=request.full_url,
+            )
+            return target_response
+        raise AssertionError("config redirect transport attempted an unexpected additional request")
+
+    return {
+        "open": fake_open,
+        "requests": requests,
+        "fixture": fixture,
+        "descriptor_body": descriptor_body,
+        "target_response": lambda: target_response,
+        "initial_error_body": initial_error_body,
+        "target_error_body": target_error_body,
+    }
+
+
+def _run_verifier_main(reference, fake_open, root):
+    report_path = root / "report.md"
+    summary_path = root / "GITHUB_STEP_SUMMARY"
+    verification_path = root / "verification.json"
+    github_output = root / "GITHUB_OUTPUT"
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    logs = io.StringIO()
+    log_handler = logging.StreamHandler(logs)
+    log_handler.setLevel(logging.DEBUG)
+    root_logger = logging.getLogger()
+    previous_root_level = root_logger.level
+    root_logger.addHandler(log_handler)
+    root_logger.setLevel(logging.DEBUG)
+    argv = [
+        "verify_base_manifests.py",
+        "--report", str(report_path),
+        "--verification-output", str(verification_path),
+        "--github-output", str(github_output),
+        "--run-id", WORKFLOW_RUN_ID,
+        "--run-attempt", WORKFLOW_RUN_ATTEMPT,
+    ]
+    try:
+        with (
+            patch.object(verify_base_manifests, "IMAGE_REFERENCES", (reference,)),
+            _use_synthetic_transport(fake_open),
+            patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary_path)}),
+            patch.object(sys, "argv", argv),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            exit_code = verify_base_manifests.main()
+    finally:
+        root_logger.setLevel(previous_root_level)
+        root_logger.removeHandler(log_handler)
+        log_handler.close()
+    return {
+        "exit_code": exit_code,
+        "report": report_path.read_text(encoding="utf-8"),
+        "summary": summary_path.read_text(encoding="utf-8"),
+        "stdout": stdout.getvalue(),
+        "stderr": stderr.getvalue(),
+        "logs": logs.getvalue(),
+        "root_level_restored": root_logger.level == previous_root_level,
+        "verification_path": verification_path,
+        "github_output": github_output,
+    }
 
 
 class ImageBuildPipelineTests(unittest.TestCase):
@@ -2242,6 +2369,224 @@ class ImageBuildPipelineTests(unittest.TestCase):
                     self.assertFalse(any("redirect.example" in url for url in request_urls))
                     self.assertFalse(verification_output.exists())
                     self.assertFalse(github_output.exists())
+
+    def test_config_blob_redirect_is_scoped_and_does_not_forward_credentials(self):
+        reference = verify_base_manifests.IMAGE_REFERENCES[0]
+        bearer = "synthetic-token"
+        signed_query = "X-Amz-Credential=signed-credential-secret&X-Amz-Signature=signed-signature-secret"
+        opaque_path = f"/opaque/{bearer}/%73ecret%2Fencoded-secret/path`literal`"
+        target_url = f"https://{verify_base_manifests._CONFIG_BLOB_REDIRECT_HOST}{opaque_path}?{signed_query}"
+        fixture = _config_redirect_fixture(reference, target_url)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            result = _run_verifier_main(reference, fixture["open"], Path(temporary))
+            self.assertEqual(result["exit_code"], 0)
+            self.assertTrue(result["verification_path"].exists())
+            self.assertTrue(result["github_output"].exists())
+            evidence = json.loads(result["verification_path"].read_text(encoding="utf-8"))
+            encoded_evidence = result["github_output"].read_text(encoding="utf-8").split("=", 1)[1].strip()
+            decoded_evidence = json.loads(base64.urlsafe_b64decode(encoded_evidence))
+            diagnostics = "\n".join(
+                (result["report"], result["summary"], result["stdout"], result["stderr"], result["logs"])
+            )
+            serialized = json.dumps(evidence) + json.dumps(decoded_evidence) + result["github_output"].read_text()
+
+        requests = fixture["requests"]
+        self.assertEqual(len(requests), 5)
+        self.assertEqual(requests[0].full_url, reference["token_url"])
+        self.assertEqual(requests[3].full_url, fixture["fixture"]["blob_url"])
+        self.assertEqual(requests[4].full_url, target_url)
+        self.assertEqual(requests[3].get_header("Authorization"), f"Bearer {bearer}")
+        self.assertEqual(requests[4].get_header("Authorization"), None)
+        self.assertEqual(requests[4].get_header("Cookie"), None)
+        self.assertEqual(requests[4].get_header("Referer"), None)
+        self.assertEqual(requests[4].get_header("Proxy-authorization"), None)
+        self.assertEqual(requests[4].get_header("Accept"), verify_base_manifests.ACCEPT)
+        self.assertTrue(fixture["initial_error_body"].closed)
+        self.assertTrue(fixture["target_response"]().closed)
+        self.assertNotIn(target_url, serialized)
+        for secret in (
+            bearer,
+            signed_query,
+            "signed-credential-secret",
+            "signed-signature-secret",
+            "%73ecret%2Fencoded-secret",
+            "encoded-secret",
+            "`literal`",
+            opaque_path,
+        ):
+            self.assertNotIn(secret, diagnostics)
+            self.assertNotIn(secret, serialized)
+        self.assertNotIn("/layers/", "\n".join(request.full_url for request in requests))
+        self.assertEqual(evidence["images"][reference["name"]]["config_blob"]["request"], fixture["fixture"]["blob_url"])
+
+    def test_config_blob_redirect_rejects_unexpected_destinations_without_following(self):
+        reference = verify_base_manifests.IMAGE_REFERENCES[0]
+        host = verify_base_manifests._CONFIG_BLOB_REDIRECT_HOST
+        rejected = (
+            ("unapproved host", "https://attacker.invalid/object?signature=private-query"),
+            ("cloudfront suffix lookalike", f"https://{host}.attacker.invalid/object?signature=private-query"),
+            ("other cloudfront host", "https://other.cloudfront.net/object?signature=private-query"),
+            ("http", f"http://{host}/object?signature=private-query"),
+            ("unexpected port", f"https://{host}:8443/object?signature=private-query"),
+            ("userinfo", f"https://user:private-password@{host}/object?signature=private-query"),
+            ("invalid port", f"https://{host}:not-a-port/object?signature=private-query"),
+            ("fragment", f"https://{host}/object?signature=private-query#private-fragment"),
+            ("relative location", "/v2/redirect?signature=private-query"),
+            ("control characters", f"https://{host}/object\nprivate-line\rprivate-return\x01private-control"),
+            ("malformed percent escape", f"https://{host}/object?signature=%GG-private-query"),
+        )
+        for label, target in rejected:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as temporary:
+                fixture = _config_redirect_fixture(reference, target)
+                result = _run_verifier_main(reference, fixture["open"], Path(temporary))
+                diagnostics = "\n".join(
+                    (result["report"], result["summary"], result["stdout"], result["stderr"], result["logs"])
+                )
+                self.assertEqual(result["exit_code"], 1)
+                self.assertEqual(len(fixture["requests"]), 4)
+                self.assertTrue(fixture["initial_error_body"].closed)
+                self.assertIsNone(fixture["target_response"]())
+                self.assertNotIn(target, diagnostics)
+                self.assertNotIn("private-query", diagnostics)
+                self.assertNotIn("private-password", diagnostics)
+                self.assertNotIn("private-fragment", diagnostics)
+                self.assertFalse(result["verification_path"].exists())
+                self.assertFalse(result["github_output"].exists())
+
+    def test_direct_manifest_digest_lookup_redirect_remains_rejected(self):
+        reference = verify_base_manifests.IMAGE_REFERENCES[0]
+        fixture = _direct_manifest_fixture(reference)
+        raw_location = (
+            "https://attacker.invalid/private-path?X-Amz-Signature=private-signature#private-fragment"
+        )
+        error_body = io.BytesIO(b"digest lookup redirect response body is private")
+        requests = []
+        calls = 0
+        logger = logging.getLogger("msa.synthetic.digest-lookup-redirect")
+
+        def fake_open(request, timeout):
+            nonlocal calls
+            calls += 1
+            requests.append(request)
+            if calls < 3:
+                return fixture["open"](request, timeout)
+            if calls == 3:
+                logger.debug("captured-debug")
+                logger.info("captured-info")
+                logger.warning("captured-warning")
+                logger.error("captured-error")
+                raise HTTPError(
+                    request.full_url,
+                    307,
+                    "Temporary Redirect",
+                    {"Location": raw_location},
+                    error_body,
+                )
+            raise AssertionError("digest-lookup redirect destination was contacted")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            result = _run_verifier_main(reference, fake_open, Path(temporary))
+            diagnostics = "\n".join(
+                (result["report"], result["summary"], result["stdout"], result["stderr"], result["logs"])
+            )
+            self.assertEqual(result["exit_code"], 1)
+            self.assertIn("Failed request stage: `manifest_request`", result["report"])
+            self.assertEqual(calls, 3)
+            self.assertEqual(
+                [request.full_url for request in requests],
+                [reference["token_url"], fixture["tag_url"], fixture["digest_url"]],
+            )
+            self.assertTrue(error_body.closed)
+            self.assertFalse(result["verification_path"].exists())
+            self.assertFalse(result["github_output"].exists())
+            self.assertTrue(result["root_level_restored"])
+            for record in ("captured-debug", "captured-info", "captured-warning", "captured-error"):
+                self.assertIn(record, result["logs"])
+            for secret in (raw_location, "private-path", "private-signature", "private-fragment", "digest lookup redirect response body"):
+                self.assertNotIn(secret, diagnostics)
+
+    def test_config_blob_redirect_rejects_second_redirect_and_non_200(self):
+        reference = verify_base_manifests.IMAGE_REFERENCES[0]
+        host = verify_base_manifests._CONFIG_BLOB_REDIRECT_HOST
+        cases = (
+            ("second redirect", 307, f"https://attacker.invalid/second?secret=second-signature"),
+            ("target forbidden", 403, None),
+        )
+        for label, status, second_location in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as temporary:
+                first_location = f"https://{host}/opaque/first?signature=first-signature"
+                fixture = _config_redirect_fixture(
+                    reference,
+                    first_location,
+                    target_status=status,
+                    target_location=second_location,
+                )
+                result = _run_verifier_main(reference, fixture["open"], Path(temporary))
+                diagnostics = "\n".join(
+                    (result["report"], result["summary"], result["stdout"], result["stderr"], result["logs"])
+                )
+                self.assertEqual(result["exit_code"], 1)
+                self.assertEqual(len(fixture["requests"]), 5)
+                self.assertTrue(fixture["initial_error_body"].closed)
+                self.assertTrue(fixture["target_error_body"].closed)
+                self.assertNotIn("first-signature", diagnostics)
+                self.assertNotIn("second-signature", diagnostics)
+                self.assertNotIn("attacker.invalid/second", diagnostics)
+                self.assertFalse(result["verification_path"].exists())
+                self.assertFalse(result["github_output"].exists())
+
+    def test_config_blob_redirect_preserves_size_digest_json_and_platform_checks(self):
+        reference = verify_base_manifests.IMAGE_REFERENCES[0]
+        limit = verify_base_manifests.MAX_METADATA_RESPONSE_BYTES
+        location = f"https://{verify_base_manifests._CONFIG_BLOB_REDIRECT_HOST}/opaque?signature=private-signature"
+        wrong_digest = "sha256:" + "0" * 64
+        cases = (
+            ("descriptor size mismatch", {"config_size": 1}, None, 200, "application/octet-stream", True, "byte count"),
+            ("descriptor digest mismatch", {"config_digest": wrong_digest}, None, 200, "application/octet-stream", True, "SHA-256"),
+            ("invalid json", {"config_body": b"{malformed"}, None, 200, "application/octet-stream", True, "valid UTF-8 JSON"),
+            ("invalid platform", {"config_body": b'{"os":"windows","architecture":"amd64"}'}, None, 200, "application/octet-stream", True, "platform OS"),
+            ("wrong config media type", {}, None, 200, "application/json", True, "unexpected registry response media type"),
+        )
+        for label, descriptor_options, target_body, target_status, media_type, include_length, expected_error in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as temporary:
+                fixture = _config_redirect_fixture(
+                    reference,
+                    location,
+                    **descriptor_options,
+                    target_body=target_body,
+                    target_status=target_status,
+                    target_media_type=media_type,
+                    target_content_length=include_length,
+                )
+                result = _run_verifier_main(reference, fixture["open"], Path(temporary))
+                self.assertEqual(result["exit_code"], 1)
+                self.assertIn(expected_error, result["report"])
+                self.assertTrue(fixture["initial_error_body"].closed)
+                self.assertTrue(fixture["target_response"]().closed)
+                self.assertEqual(len(fixture["requests"]), 5)
+                self.assertNotIn("private-signature", result["report"])
+                self.assertFalse(result["verification_path"].exists())
+                self.assertFalse(result["github_output"].exists())
+
+        with tempfile.TemporaryDirectory() as temporary:
+            body = b"x" * limit
+            fixture = _config_redirect_fixture(
+                reference,
+                location,
+                config_body=body,
+                target_body=body + b"overflow",
+                target_content_length=False,
+            )
+            result = _run_verifier_main(reference, fixture["open"], Path(temporary))
+            response = fixture["target_response"]()
+            self.assertEqual(result["exit_code"], 1)
+            self.assertIn("exceeds the metadata size limit", result["report"])
+            self.assertTrue(response.closed)
+            self.assertLessEqual(response.bytes_delivered, limit + 1)
+            self.assertTrue(fixture["initial_error_body"].closed)
+            self.assertFalse(result["verification_path"].exists())
+            self.assertFalse(result["github_output"].exists())
 
     def test_malformed_json_fails_closed(self):
         response = _FakeResponse(

@@ -38,6 +38,8 @@ CONFIG_TYPES = {
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 MAX_METADATA_RESPONSE_BYTES = 1024 * 1024
 _READ_CHUNK_BYTES = 64 * 1024
+_CONFIG_BLOB_REDIRECT_HOST = "d5l0dvt14r5h8.cloudfront.net"
+_USER_AGENT = "MSA-readonly-manifest-verifier/1.0"
 
 
 class _RejectRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -465,6 +467,175 @@ def _validate_descriptor(
     return media_type, digest, size
 
 
+def _validated_config_blob_redirect(location_headers) -> str | None:
+    values = _header_values(location_headers, "Location")
+    if len(values) != 1 or not isinstance(values[0], str):
+        return None
+    location = values[0]
+    if (
+        not location
+        or any(ord(char) < 0x21 or ord(char) == 0x7F or char.isspace() for char in location)
+        or "\\" in location
+        or "#" in location
+        or re.search(r"%(?![0-9A-Fa-f]{2})", location)
+    ):
+        return None
+    if not location.lower().startswith("https://"):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(location)
+        if parsed.scheme.lower() != "https":
+            return None
+        if parsed.username is not None or parsed.password is not None:
+            return None
+        if parsed.hostname is None or parsed.hostname.lower() != _CONFIG_BLOB_REDIRECT_HOST:
+            return None
+        if parsed.port not in (None, 443):
+            return None
+        if parsed.netloc.lower() not in {
+            _CONFIG_BLOB_REDIRECT_HOST,
+            _CONFIG_BLOB_REDIRECT_HOST + ":443",
+        }:
+            return None
+        if not parsed.path.startswith("/") or not parsed.path or parsed.fragment:
+            return None
+    except (TypeError, ValueError):
+        return None
+    return location
+
+
+def _config_redirect_failure(status: int | None, headers, request_url: str) -> RegistryRequestFailure:
+    location_present, destination = _safe_redirect_destination(headers, request_url)
+    return RegistryRequestFailure(
+        "image_config_request",
+        status=status,
+        location_present=location_present,
+        redirect_destination=destination,
+    )
+
+
+def _response_status(response) -> int | None:
+    status = getattr(response, "status", None)
+    if status is None and hasattr(response, "getcode"):
+        status = response.getcode()
+    return status if isinstance(status, int) else None
+
+
+def _open_redirected_config_blob(target_url: str):
+    request = urllib.request.Request(
+        target_url,
+        headers={"User-Agent": _USER_AGENT, "Accept": ACCEPT},
+    )
+    try:
+        response = _open_response(request, timeout=20)
+    except urllib.error.HTTPError as error:
+        status = error.code
+        error_headers = error.headers
+        try:
+            failure = _config_redirect_failure(status, error_headers, target_url)
+        finally:
+            error.close()
+        raise failure from None
+    except Exception as error:
+        raise RegistryRequestFailure("image_config_request", error_type=type(error).__name__) from None
+
+    status = _response_status(response)
+    if status is not None and 300 <= status < 400:
+        failure = _config_redirect_failure(status, response.headers, target_url)
+        response.close()
+        raise failure
+    return response
+
+
+def _open_config_blob_response(request_url: str, headers: dict[str, str]):
+    request = urllib.request.Request(
+        request_url,
+        headers={"User-Agent": _USER_AGENT, **headers},
+    )
+    try:
+        response = _open_response(request, timeout=20)
+    except urllib.error.HTTPError as error:
+        status = error.code
+        error_headers = error.headers
+        try:
+            location_present, destination = _safe_redirect_destination(error_headers, request_url)
+            target_url = _validated_config_blob_redirect(error_headers) if status == 307 else None
+        finally:
+            error.close()
+        if target_url is None:
+            raise RegistryRequestFailure(
+                "image_config_request",
+                status=status,
+                location_present=location_present,
+                redirect_destination=destination,
+            ) from None
+        return _open_redirected_config_blob(target_url), target_url
+    except Exception as error:
+        raise RegistryRequestFailure("image_config_request", error_type=type(error).__name__) from None
+
+    status = _response_status(response)
+    if status is not None and 300 <= status < 400:
+        location_present, destination = _safe_redirect_destination(response.headers, request_url)
+        target_url = _validated_config_blob_redirect(response.headers) if status == 307 else None
+        response.close()
+        if target_url is None:
+            raise RegistryRequestFailure(
+                "image_config_request",
+                status=status,
+                location_present=location_present,
+                redirect_destination=destination,
+            )
+        return _open_redirected_config_blob(target_url), target_url
+    return response, request_url
+
+
+def _config_response_url_matches(response_url: str, request_url: str) -> bool:
+    try:
+        actual = urllib.parse.urlsplit(response_url)
+        requested = urllib.parse.urlsplit(request_url)
+        return (
+            actual.scheme.lower() == "https"
+            and requested.scheme.lower() == "https"
+            and actual.hostname is not None
+            and actual.hostname.lower() == requested.hostname.lower()
+            and actual.port == requested.port
+            and actual.path == requested.path
+            and actual.query == requested.query
+            and actual.username is None
+            and actual.password is None
+            and not actual.fragment
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def _fetch_config_blob_bytes(request_url: str, headers: dict[str, str]) -> tuple[bytes, str, list[str], str]:
+    response, expected_response_url = _open_config_blob_response(request_url, headers)
+    with response:
+        status = _response_status(response)
+        if status is not None and 300 <= status < 400:
+            raise _config_redirect_failure(status, response.headers, expected_response_url)
+        if status != 200:
+            location_present, destination = _safe_redirect_destination(response.headers, expected_response_url)
+            raise RegistryRequestFailure(
+                "image_config_request",
+                status=status,
+                location_present=location_present,
+                redirect_destination=destination,
+            )
+
+        final_url = response.geturl() if hasattr(response, "geturl") else expected_response_url
+        if not _config_response_url_matches(final_url, expected_response_url):
+            raise ManifestVerificationError("image config response URL differs from the exact HTTPS request URL")
+
+        media = _media_type(response.headers)
+        if media not in CONFIG_TYPES | {"application/octet-stream"}:
+            raise ManifestVerificationError(f"unexpected registry response media type: {media or '<missing>'}")
+        body = _read_limited(response)
+        digest_headers = _header_values(response.headers, "Docker-Content-Digest")
+    return body, media, digest_headers, "HTTP 200"
+
+
 def _verify_config_blob(
     *,
     registry: str,
@@ -479,12 +650,7 @@ def _verify_config_blob(
         max_size=MAX_METADATA_RESPONSE_BYTES,
     )
     request_url = f"https://{registry}/v2/{repository}/blobs/{digest}"
-    body, response_media, response_digest, response_status = _fetch_bytes(
-        request_url,
-        authorization,
-        stage="image_config_request",
-        expected_media_types=CONFIG_TYPES | {"application/octet-stream"},
-    )
+    body, response_media, response_digest, response_status = _fetch_config_blob_bytes(request_url, authorization)
     if response_media not in {descriptor_media, "application/octet-stream"}:
         raise ManifestVerificationError("image config response media type differs from its descriptor")
     if len(body) != size:
