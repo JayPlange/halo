@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -7,7 +8,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-import ast
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -17,10 +17,10 @@ REPO = PROJECT.parents[1]
 BUILD = PROJECT / "image_build"
 sys.path.insert(0, str(BUILD))
 sys.path.insert(0, str(PROJECT.parent))
-import prepare_contexts  # noqa: E402
-from minimum_safe_action import validation_bundle  # noqa: E402
 import msa_exec  # noqa: E402
+import prepare_contexts  # noqa: E402
 import verify_base_manifests  # noqa: E402
+from minimum_safe_action import validation_bundle  # noqa: E402
 
 # Synthetic format fixtures only; never inserted into a job spec or build configuration.
 SERVER_BASE = "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0@sha256:" + "a" * 64
@@ -319,7 +319,6 @@ class ImageBuildPipelineTests(unittest.TestCase):
 
         for reference in verify_base_manifests.IMAGE_REFERENCES:
             with self.subTest(reference=reference["name"]):
-                current_registry_host = reference["registry"]
                 child_type = "application/vnd.oci.image.manifest.v1+json"
                 child_body = {
                     "schemaVersion": 2,
@@ -356,7 +355,7 @@ class ImageBuildPipelineTests(unittest.TestCase):
                 queued = [token_body, index_response, child_response]
                 requests = []
 
-                def fake_open(request, timeout):
+                def fake_open(request, timeout, queued=queued, requests=requests):
                     requests.append(request)
                     item = queued.pop(0)
                     item.final_url = request.full_url
@@ -433,7 +432,7 @@ class ImageBuildPipelineTests(unittest.TestCase):
         )
         for queue, message in (([token, no_amd64], "linux/amd64 descriptor"),):
 
-            def fake_open(request, timeout):
+            def fake_open(request, timeout, queue=queue):
                 item = queue.pop(0)
                 item.final_url = request.full_url
                 return item
@@ -653,7 +652,7 @@ class ImageBuildPipelineTests(unittest.TestCase):
                     url="https://public.ecr.aws/token/?service=public.ecr.aws",
                 )
                 with (
-                    _use_synthetic_transport(lambda request, timeout: response),
+                    _use_synthetic_transport(lambda request, timeout, response=response: response),
                     self.assertRaisesRegex(
                         verify_base_manifests.ManifestVerificationError, "exceeds the metadata size limit"
                     ),
@@ -686,7 +685,7 @@ class ImageBuildPipelineTests(unittest.TestCase):
                 headers = {} if media_type is None else {"Content-Type": media_type}
                 rejected = _FakeResponse(b'{"token":"synthetic"}', headers=headers, url=token_url)
                 with (
-                    _use_synthetic_transport(lambda request, timeout: rejected),
+                    _use_synthetic_transport(lambda request, timeout, rejected=rejected: rejected),
                     self.assertRaisesRegex(
                         verify_base_manifests.ManifestVerificationError, "unexpected registry response media type"
                     ),

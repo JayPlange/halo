@@ -7,9 +7,10 @@ import hashlib
 import json
 import os
 import re
+import sys
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 ACCEPT = ", ".join(
@@ -324,7 +325,7 @@ def verify_references(timestamp: str | None = None) -> tuple[str, bool]:
                     "error": f"{type(exc).__name__}: {exc}"[:500],
                 }
             )
-    report = _render_report(results, timestamp or datetime.now(timezone.utc).isoformat())
+    report = _render_report(results, timestamp or datetime.now(UTC).isoformat())
     return report, all(result["status"] == "VERIFIED" for result in results)
 
 
@@ -339,7 +340,7 @@ def main() -> int:
     if summary:
         with Path(summary).open("a", encoding="utf-8") as stream:
             stream.write(report + "\n")
-    print(report, end="")
+    sys.stdout.write(report)
     return 0 if success else 1
 
 
