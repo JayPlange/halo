@@ -34,15 +34,29 @@ _GITHUB_EXPRESSION_PREFIX = "$" + "{{"
 
 def _synthetic_verification_report():
     images = {}
-    for name, expected, digest, index_digest in (
+    for name, expected, digest, tag_digest in (
         ("HALO serving", prepare_contexts.VERIFIED_IMAGES["HALO serving"], SERVER_DIGEST, "sha256:" + "c" * 64),
         ("Python evaluator", prepare_contexts.VERIFIED_IMAGES["Python evaluator"], EVALUATOR_DIGEST, "sha256:" + "d" * 64),
     ):
+        root = f"https://{expected['registry']}/v2/{expected['repository']}/manifests/"
         images[name] = {
             **expected,
+            "resolution_kind": "index",
+            "tag_response": {
+                "request": root + expected["tag"],
+                "status": "HTTP 200",
+                "media_type": "application/vnd.oci.image.index.v1+json",
+                "digest": tag_digest,
+            },
+            "platform_manifest": {
+                "request": root + digest,
+                "status": "HTTP 200",
+                "media_type": "application/vnd.oci.image.manifest.v1+json",
+                "digest": digest,
+            },
             "platform": "linux/amd64",
-            "index_digest": index_digest,
-            "platform_child_digest": digest,
+            "platform_evidence_source": "index-descriptor",
+            "config_blob": None,
             "build_reference": f"{expected['configured_reference']}@{digest}",
             "status": "VERIFIED",
         }
@@ -52,6 +66,79 @@ def _synthetic_verification_report():
         "run_attempt": WORKFLOW_RUN_ATTEMPT,
         "status": "VERIFIED",
         "images": images,
+    }
+
+
+def _direct_manifest_fixture(
+    reference,
+    *,
+    manifest_type="application/vnd.oci.image.manifest.v1+json",
+    json_media_type=None,
+    schema_version=2,
+    config_body=None,
+    config_media_type=None,
+    config_digest=None,
+    config_size=None,
+    config_response_media="application/octet-stream",
+    config_content_length=True,
+    config_status=200,
+):
+    registry_root = f"https://{reference['registry']}/v2/{reference['repository']}/"
+    tag_url = registry_root + f"manifests/{reference['tag']}"
+    if config_body is None:
+        config_body = b'{"os":"linux","architecture":"amd64"}'
+    default_config_media = (
+        "application/vnd.docker.container.image.v1+json"
+        if manifest_type == "application/vnd.docker.distribution.manifest.v2+json"
+        else "application/vnd.oci.image.config.v1+json"
+    )
+    config_media_type = config_media_type or default_config_media
+    actual_config_digest = "sha256:" + hashlib.sha256(config_body).hexdigest()
+    descriptor_digest = config_digest or actual_config_digest
+    descriptor_size = len(config_body) if config_size is None else config_size
+    value = {
+        "schemaVersion": schema_version,
+        "mediaType": json_media_type or manifest_type,
+        "config": {
+            "mediaType": config_media_type,
+            "digest": descriptor_digest,
+            "size": descriptor_size,
+        },
+        "layers": [],
+    }
+    manifest_response, manifest_bytes = _json_response(value, manifest_type, url=tag_url)
+    token_response, _ = _json_response(
+        {"token": "synthetic-token"},
+        "application/json",
+        url=reference["token_url"],
+    )
+    headers = {"Content-Type": config_response_media}
+    if config_content_length:
+        headers["Content-Length"] = str(len(config_body))
+    config_response = _FakeResponse(
+        config_body,
+        headers=headers,
+        status=config_status,
+        url=registry_root + f"blobs/{descriptor_digest}",
+    )
+    responses = [token_response, manifest_response, config_response]
+    requests = []
+
+    def fake_open(request, timeout):
+        requests.append(request)
+        response = responses.pop(0)
+        response.url = request.full_url
+        return response
+
+    return {
+        "open": fake_open,
+        "requests": requests,
+        "responses": responses,
+        "tag_digest": "sha256:" + hashlib.sha256(manifest_bytes).hexdigest(),
+        "config_digest": descriptor_digest,
+        "config_body": config_body,
+        "tag_url": tag_url,
+        "blob_url": registry_root + f"blobs/{descriptor_digest}",
     }
 
 
@@ -943,7 +1030,8 @@ class ImageBuildPipelineTests(unittest.TestCase):
                 self.assertTrue(requests[2].full_url.endswith(f"/manifests/{child_digest}"))
 
     def test_verifier_emits_same_run_build_evidence_only_after_both_images_verify(self):
-        def result(reference, digest, index_digest):
+        def result(reference, digest, tag_digest):
+            root = f"https://{reference['registry']}/v2/{reference['repository']}/manifests/"
             return {
                 "name": reference["name"],
                 "registry": reference["registry"],
@@ -951,9 +1039,22 @@ class ImageBuildPipelineTests(unittest.TestCase):
                 "tag": reference["tag"],
                 "reference": reference["configured_reference"],
                 "canonical_reference": reference["canonical_reference"],
-                "index_digest": index_digest,
+                "resolution_kind": "index",
+                "tag_response": {
+                    "request": root + reference["tag"],
+                    "status": "HTTP 200",
+                    "media_type": "application/vnd.oci.image.index.v1+json",
+                    "digest": tag_digest,
+                },
+                "platform_manifest": {
+                    "request": root + digest,
+                    "status": "HTTP 200",
+                    "media_type": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": digest,
+                },
                 "platform": "linux/amd64",
-                "platform_child_digest": digest,
+                "platform_evidence_source": "index-descriptor",
+                "config_blob": None,
                 "status": "VERIFIED",
             }
 
@@ -978,6 +1079,7 @@ class ImageBuildPipelineTests(unittest.TestCase):
                 )
             self.assertTrue(success)
             document = json.loads(verification_path.read_text(encoding="utf-8"))
+            self.assertEqual(document["schema_version"], "msa.base-image-verification/1.1")
             self.assertEqual(document["run_id"], WORKFLOW_RUN_ID)
             self.assertEqual(document["run_attempt"], WORKFLOW_RUN_ATTEMPT)
             encoded = output_path.read_text(encoding="utf-8").strip().split("=", 1)[1]
@@ -1099,6 +1201,342 @@ class ImageBuildPipelineTests(unittest.TestCase):
             ),
         ):
             verify_base_manifests._resolve_one(reference)
+
+    def test_direct_oci_and_docker_manifests_verify_config_platform_without_layers(self):
+        reference = verify_base_manifests.IMAGE_REFERENCES[0]
+        for media_type in (
+            "application/vnd.oci.image.manifest.v1+json",
+            "application/vnd.docker.distribution.manifest.v2+json",
+        ):
+            with self.subTest(media_type=media_type):
+                fixture = _direct_manifest_fixture(reference, manifest_type=media_type)
+                with _use_synthetic_transport(fixture["open"]):
+                    result = verify_base_manifests._resolve_one(reference)
+                self.assertEqual(result["resolution_kind"], "manifest")
+                self.assertEqual(result["tag_response"]["digest"], fixture["tag_digest"])
+                self.assertEqual(result["platform_manifest"]["digest"], fixture["tag_digest"])
+                self.assertEqual(result["platform_evidence_source"], "image-config")
+                self.assertEqual(result["config_blob"]["digest"], fixture["config_digest"])
+                self.assertNotEqual(fixture["config_digest"], fixture["tag_digest"])
+                self.assertEqual(result["platform"], "linux/amd64")
+                self.assertEqual(
+                    [request.full_url for request in fixture["requests"]],
+                    [reference["token_url"], fixture["tag_url"], fixture["blob_url"]],
+                )
+                self.assertEqual(fixture["responses"], [])
+                self.assertFalse(any("/layers/" in request.full_url for request in fixture["requests"]))
+
+                evaluator = _synthetic_verification_report()["images"]["Python evaluator"]
+                evaluator_result = {
+                    "name": "Python evaluator",
+                    "registry": evaluator["registry"],
+                    "repository": evaluator["repository"],
+                    "tag": evaluator["tag"],
+                    "reference": evaluator["configured_reference"],
+                    "canonical_reference": evaluator["canonical_reference"],
+                    "resolution_kind": evaluator["resolution_kind"],
+                    "tag_response": evaluator["tag_response"],
+                    "platform_manifest": evaluator["platform_manifest"],
+                    "platform": evaluator["platform"],
+                    "platform_evidence_source": evaluator["platform_evidence_source"],
+                    "config_blob": evaluator["config_blob"],
+                    "status": "VERIFIED",
+                }
+                document = verify_base_manifests._verified_document(
+                    [result, evaluator_result],
+                    WORKFLOW_RUN_ID,
+                    WORKFLOW_RUN_ATTEMPT,
+                )
+                self.assertEqual(document["images"]["HALO serving"]["config_blob"]["digest"], fixture["config_digest"])
+                self.assertEqual(
+                    document["images"]["HALO serving"]["build_reference"],
+                    f"{reference['configured_reference']}@{fixture['tag_digest']}",
+                )
+                self.assertNotIn(
+                    f"@{fixture['config_digest']}",
+                    document["images"]["HALO serving"]["build_reference"],
+                )
+                self.assertEqual(
+                    prepare_contexts.verified_base_images(
+                        document,
+                        expected_run_id=WORKFLOW_RUN_ID,
+                        expected_run_attempt=WORKFLOW_RUN_ATTEMPT,
+                    )["serving"],
+                    f"{reference['configured_reference']}@{fixture['tag_digest']}",
+                )
+
+    def test_direct_manifest_invalid_config_and_manifest_evidence_fails_closed(self):
+        reference = verify_base_manifests.IMAGE_REFERENCES[0]
+        cases = (
+            ("missing os", b'{"architecture":"amd64"}', {}, "platform OS"),
+            ("wrong os", b'{"os":"windows","architecture":"amd64"}', {}, "platform OS"),
+            ("missing architecture", b'{"os":"linux"}', {}, "platform architecture"),
+            ("wrong architecture", b'{"os":"linux","architecture":"arm64"}', {}, "platform architecture"),
+            ("variant conflict", b'{"os":"linux","architecture":"amd64","variant":"v3"}', {}, "variant conflicts"),
+            ("bad config json", b'{bad', {}, "not valid UTF-8 JSON"),
+            ("non-object config", b'[]', {}, "JSON must be an object"),
+            ("duplicate keys", b'{"os":"linux","os":"windows","architecture":"amd64"}', {}, "duplicate object keys"),
+            ("bad config digest", b'{"os":"linux","architecture":"amd64"}', {"config_digest": "sha256:BAD"}, "invalid SHA-256 digest"),
+            ("zero config size", b'{"os":"linux","architecture":"amd64"}', {"config_size": 0}, "at least 1"),
+            ("size mismatch", b'{"os":"linux","architecture":"amd64"}', {"config_size": 1}, "byte count differs"),
+            ("blob digest mismatch", b'{"os":"linux","architecture":"amd64"}', {"config_digest": "sha256:" + "f" * 64}, "SHA-256 differs"),
+            ("unsupported config type", b'{"os":"linux","architecture":"amd64"}', {"config_media_type": "application/unknown"}, "unsupported media type"),
+            ("malformed config type", b'{"os":"linux","architecture":"amd64"}', {"config_media_type": ["application/unknown"]}, "missing a media type"),
+            ("redirect", b'{"os":"linux","architecture":"amd64"}', {"config_status": 302}, "redirect rejected"),
+            ("manifest media mismatch", b'{"os":"linux","architecture":"amd64"}', {"json_media_type": "application/vnd.docker.distribution.manifest.v2+json"}, "media type disagrees"),
+            ("invalid schema", b'{"os":"linux","architecture":"amd64"}', {"schema_version": 1}, "schemaVersion 2"),
+            ("float schema", b'{"os":"linux","architecture":"amd64"}', {"schema_version": 2.0}, "schemaVersion 2"),
+            ("boolean schema", b'{"os":"linux","architecture":"amd64"}', {"schema_version": True}, "schemaVersion 2"),
+            ("string schema", b'{"os":"linux","architecture":"amd64"}', {"schema_version": "2"}, "schemaVersion 2"),
+            ("null schema", b'{"os":"linux","architecture":"amd64"}', {"schema_version": None}, "schemaVersion 2"),
+            ("config response media mismatch", b'{"os":"linux","architecture":"amd64"}', {"config_response_media": "application/vnd.docker.container.image.v1+json"}, "differs from its descriptor"),
+        )
+        for label, body, options, expected_error in cases:
+            with self.subTest(case=label):
+                fixture = _direct_manifest_fixture(reference, config_body=body, **options)
+                with (
+                    _use_synthetic_transport(fixture["open"]),
+                    self.assertRaisesRegex(verify_base_manifests.ManifestVerificationError, expected_error),
+                ):
+                    verify_base_manifests._resolve_one(reference)
+
+    def test_strict_schema_version_accepts_integer_two_and_rejects_float_bool_and_string(self):
+        reference = verify_base_manifests.IMAGE_REFERENCES[0]
+        fixture = _direct_manifest_fixture(reference, schema_version=2)
+        with _use_synthetic_transport(fixture["open"]):
+            result = verify_base_manifests._resolve_one(reference)
+        self.assertEqual(result["resolution_kind"], "manifest")
+
+        for label, schema_version in (("float", 2.0), ("boolean", True), ("string", "2")):
+            with self.subTest(schema_version=label):
+                fixture = _direct_manifest_fixture(reference, schema_version=schema_version)
+                with (
+                    _use_synthetic_transport(fixture["open"]),
+                    self.assertRaisesRegex(
+                        verify_base_manifests.ManifestVerificationError,
+                        "schemaVersion 2",
+                    ),
+                ):
+                    verify_base_manifests._resolve_one(reference)
+
+        child_type = "application/vnd.oci.image.manifest.v1+json"
+        index_type = "application/vnd.oci.image.index.v1+json"
+        for label, child_schema in (
+            ("float child", 2.0),
+            ("boolean child", True),
+            ("string child", "2"),
+            ("null child", None),
+        ):
+            with self.subTest(schema_version=label):
+                child_response, child_bytes = _json_response(
+                    {
+                        "schemaVersion": child_schema,
+                        "mediaType": child_type,
+                        "config": {"digest": "sha256:" + "a" * 64},
+                        "layers": [],
+                    },
+                    child_type,
+                    url=f"https://{reference['registry']}/v2/{reference['repository']}/manifests/child",
+                )
+                child_digest = "sha256:" + hashlib.sha256(child_bytes).hexdigest()
+                index_response, _ = _json_response(
+                    {
+                        "schemaVersion": 2,
+                        "mediaType": index_type,
+                        "manifests": [
+                            {
+                                "mediaType": child_type,
+                                "digest": child_digest,
+                                "size": len(child_bytes),
+                                "platform": {"os": "linux", "architecture": "amd64"},
+                            }
+                        ],
+                    },
+                    index_type,
+                    url=f"https://{reference['registry']}/v2/{reference['repository']}/manifests/{reference['tag']}",
+                )
+                token_response, _ = _json_response(
+                    {"token": "synthetic"}, "application/json", url=reference["token_url"]
+                )
+                queue = [token_response, index_response, child_response]
+
+                def fake_open(request, timeout):
+                    response = queue.pop(0)
+                    response.url = request.full_url
+                    return response
+
+                with (
+                    _use_synthetic_transport(fake_open),
+                    self.assertRaisesRegex(
+                        verify_base_manifests.ManifestVerificationError,
+                        "schemaVersion 2",
+                    ),
+                ):
+                    verify_base_manifests._resolve_one(reference)
+
+    def test_duplicate_verification_evidence_keys_fail_before_outputs(self):
+        report = _synthetic_verification_report()
+        raw = json.dumps(report, separators=(",", ":"))
+        duplicate_cases = (
+            ("schema version", raw.replace("{", '{"schema_version":"msa.base-image-verification/1.0",', 1)),
+            ("run ID", raw.replace("{", '{"run_id":"old-run",', 1)),
+            ("run attempt", raw.replace("{", '{"run_attempt":"99",', 1)),
+            ("image records", raw.replace('"images":{', '"images":{"HALO serving":{},', 1)),
+            (
+                "nested image record",
+                raw.replace('"HALO serving":{"registry":', '"HALO serving":{"repository":"wrong", "registry":', 1),
+            ),
+            (
+                "nested response evidence",
+                raw.replace('"tag_response":{"request":', '"tag_response":{"digest":"sha256:' + "e" * 64 + '","request":', 1),
+            ),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for label, malformed in duplicate_cases:
+                with self.subTest(case=label):
+                    report_path = root / f"{label.replace(' ', '-')}.json"
+                    output_path = root / f"{label.replace(' ', '-')}-github-output"
+                    report_path.write_text(malformed, encoding="utf-8")
+                    output_root = root / f"{label.replace(' ', '-')}-contexts"
+                    with (
+                        patch.object(
+                            sys,
+                            "argv",
+                            [
+                                "prepare_contexts.py",
+                                "--repo-root", str(REPO),
+                                "--output-root", str(output_root),
+                                "--verification-report", str(report_path),
+                                "--expected-run-id", WORKFLOW_RUN_ID,
+                                "--expected-run-attempt", WORKFLOW_RUN_ATTEMPT,
+                                "--github-output", str(output_path),
+                            ],
+                        ),
+                        self.assertRaisesRegex(ValueError, "duplicate key"),
+                    ):
+                        prepare_contexts.main()
+                    self.assertFalse(output_path.exists())
+                    self.assertFalse(output_root.exists())
+
+    def test_evidence_schema_version_requires_exact_v11_string(self):
+        valid = _synthetic_verification_report()
+        self.assertEqual(
+            prepare_contexts.verified_base_images(
+                valid,
+                expected_run_id=WORKFLOW_RUN_ID,
+                expected_run_attempt=WORKFLOW_RUN_ATTEMPT,
+            )["serving"],
+            f"public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0@{SERVER_DIGEST}",
+        )
+        for label, schema_version in (
+            ("number 1.1", 1.1),
+            ("boolean", True),
+            ("old string", "msa.base-image-verification/1.0"),
+            ("unsupported string", "msa.base-image-verification/1.2"),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                report = json.loads(json.dumps(valid))
+                report["schema_version"] = schema_version
+                report_path = root / "report.json"
+                report_path.write_text(json.dumps(report), encoding="utf-8")
+                output_path = root / "GITHUB_OUTPUT"
+                with (
+                    patch.object(
+                        sys,
+                        "argv",
+                        [
+                            "prepare_contexts.py",
+                            "--repo-root", str(REPO),
+                            "--output-root", str(root / "contexts"),
+                            "--verification-report", str(report_path),
+                            "--expected-run-id", WORKFLOW_RUN_ID,
+                            "--expected-run-attempt", WORKFLOW_RUN_ATTEMPT,
+                            "--github-output", str(output_path),
+                        ],
+                    ),
+                    self.assertRaisesRegex(ValueError, "missing, unsuccessful, or stale"),
+                ):
+                    prepare_contexts.main()
+                self.assertFalse(output_path.exists())
+                self.assertFalse((root / "contexts").exists())
+
+    def test_duplicate_context_manifest_keys_fail_before_build_outputs(self):
+        report = _synthetic_verification_report()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            contexts = prepare_contexts.build_contexts(
+                REPO,
+                root / "contexts",
+                verification_report=report,
+                expected_run_id=WORKFLOW_RUN_ID,
+                expected_run_attempt=WORKFLOW_RUN_ATTEMPT,
+            )
+            serving_manifest = contexts["serving"] / "context-manifest.json"
+            raw = serving_manifest.read_text(encoding="utf-8")
+            malformed = raw.replace(
+                '  "base_image":',
+                '  "base_image": "ambiguous",\n  "base_image":',
+                1,
+            )
+            serving_manifest.write_text(malformed, encoding="utf-8")
+            output_path = root / "GITHUB_OUTPUT"
+            with self.assertRaisesRegex(ValueError, "duplicate key"):
+                prepare_contexts.emit_verified_base_image_outputs(
+                    contexts,
+                    report,
+                    expected_run_id=WORKFLOW_RUN_ID,
+                    expected_run_attempt=WORKFLOW_RUN_ATTEMPT,
+                    github_output=output_path,
+                )
+            self.assertFalse(output_path.exists())
+
+            # Duplicate keys nested inside context metadata are rejected recursively too.
+            contexts = prepare_contexts.build_contexts(
+                REPO,
+                root / "contexts-nested",
+                verification_report=report,
+                expected_run_id=WORKFLOW_RUN_ID,
+                expected_run_attempt=WORKFLOW_RUN_ATTEMPT,
+            )
+            serving_manifest = contexts["serving"] / "context-manifest.json"
+            raw = serving_manifest.read_text(encoding="utf-8")
+            malformed = raw.replace(
+                '"files_sha256": {',
+                '"files_sha256": {"nested":"a", "nested":"b",',
+                1,
+            )
+            serving_manifest.write_text(malformed, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "duplicate key"):
+                prepare_contexts.emit_verified_base_image_outputs(
+                    contexts,
+                    report,
+                    expected_run_id=WORKFLOW_RUN_ID,
+                    expected_run_attempt=WORKFLOW_RUN_ATTEMPT,
+                    github_output=output_path,
+                )
+            self.assertFalse(output_path.exists())
+
+    def test_direct_manifest_rejects_invalid_and_oversized_config_descriptors(self):
+        reference = verify_base_manifests.IMAGE_REFERENCES[0]
+        limit = verify_base_manifests.MAX_METADATA_RESPONSE_BYTES
+        for label, options, expected_requests in (
+            ("oversized descriptor", {"config_body": b"x", "config_size": limit + 1}, 2),
+            ("oversized stream", {"config_body": b"x" * (limit + 10), "config_size": limit}, 3),
+        ):
+            with self.subTest(case=label):
+                fixture = _direct_manifest_fixture(reference, config_content_length=False, **options)
+                with (
+                    _use_synthetic_transport(fixture["open"]),
+                    self.assertRaisesRegex(
+                        verify_base_manifests.ManifestVerificationError,
+                        "exceeds the metadata size limit",
+                    ),
+                ):
+                    verify_base_manifests._resolve_one(reference)
+                self.assertEqual(len(fixture["requests"]), expected_requests)
+                self.assertFalse(any("/layers/" in request.full_url for request in fixture["requests"]))
 
     def test_verification_workflow_is_separate_and_never_builds_or_publishes(self):
         workflow = (REPO / ".github/workflows/msa-baseline-a-images.yml").read_text(encoding="utf-8")
@@ -1272,7 +1710,7 @@ class ImageBuildPipelineTests(unittest.TestCase):
         )
         with (
             _use_synthetic_transport(lambda request, timeout: response),
-            self.assertRaisesRegex(verify_base_manifests.ManifestVerificationError, "not valid JSON"),
+            self.assertRaisesRegex(verify_base_manifests.ManifestVerificationError, "not valid UTF-8 JSON"),
         ):
             verify_base_manifests._fetch_json(
                 response.url,

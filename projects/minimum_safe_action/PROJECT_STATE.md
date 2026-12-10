@@ -1,0 +1,336 @@
+# Current status update (2026-12-10, null schema-version coverage and local commit)
+
+- **Independent review:** CONDITIONAL PASS. It confirmed the strict-type checks and recursive duplicate-key rejection, with Python 3.12 execution unavailable and an explicit null schema-version regression case requested.
+- **Coverage completed:** the focused tests now explicitly reject `schemaVersion: null` for both the top-level manifest and child-manifest paths. Existing cases reject float `2.0`, boolean `true`, string `"2"`, and other invalid schema values. The evidence `schema_version` remains the exact string `msa.base-image-verification/1.1`; numeric, boolean, and unsupported strings are rejected.
+- **Validation:** `C:\Python314\python.exe --version` reported Python 3.14.2. `C:\Python314\python.exe -B -m unittest projects.minimum_safe_action.tests.test_image_build_pipeline -v` ran 48 tests and passed. `git diff --check` passed. Python 3.12 remains unavailable and compatibility is unverified.
+- **Local commit context:** branch `msa/baseline-a-image-build-integration`, pre-commit HEAD/parent `b6105acf07f81524f3b9f12e988488563b9a4f91`. This state update is included in the focused local hardening commit created for this task; the resulting commit ID is reported separately. No push is authorized or performed.
+- **Baseline A remains blocked:** no live registry verification, image build/publication, private bucket write/ACL test, Hugging Face job, inference, training, or spending has occurred. Image digests and runtime behavior remain unverified; the 42-case Baseline A result does not exist.
+
+**Next milestone:** independent review of the local hardening commit, then separately resolve image/runtime and storage prerequisites before seeking authorization for any remote build or Baseline A run.
+
+# Current status update (2026-12-10, strict manifest/evidence parsing)
+
+This update records the bounded follow-up to the independent review. Existing evidence version semantics remain unchanged: the only accepted `schema_version` is the exact string `msa.base-image-verification/1.1` (confirmed by the user); numeric representations are rejected.
+
+- **Fixed:** Registry manifest `schemaVersion` must have exact Python JSON integer type and value `2`; floats (`2.0`), booleans, strings, null, and other values fail for both tag and child manifests.
+- **Fixed:** `prepare_contexts.py` now loads verification reports and context manifests with duplicate-key rejection at every nesting depth. Malformed/ambiguous inputs stop before context creation or GitHub build outputs. Duplicate-key errors remain visible in validation messages.
+- **Tested:** Focused image-build suite under `C:\Python314\python.exe` version **3.14.2**: `python -B -m unittest projects.minimum_safe_action.tests.test_image_build_pipeline -v` — **48 passed**. Coverage includes schema-type cases, duplicate verification keys at top-level and nested levels, duplicate context-manifest keys, no output on rejected evidence, direct config media mismatch, and existing direct/index cases.
+- **UNVERIFIED/BLOCKED:** Python 3.12 is not installed in this environment (`py -0p` lists only Python 3.14). The 3.14 test result does not establish Python 3.12 compatibility.
+- No external operation occurred. No commit, push, workflow, registry request, image operation, Hugging Face access/job, inference, training, or spending occurred. Live registry and Docker behavior remain unverified; Baseline A remains unrun.
+
+**Next milestone:** independent review of this local correction. Keep the implementation uncommitted until that review; do not push, run workflows, build/publish images, or launch Baseline A without separate authorization.
+
+# Current status update (2026-12-10, direct image-manifest verification)
+
+This update records local, uncommitted support for tags that resolve either to an image index or directly to an image manifest. It does not change the competition base, HALO/vLLM/Python pins, model revision, or any evaluator data.
+
+- **VERIFIED locally:** `verify_base_manifests.py` now accepts the configured OCI and Docker index/list media types and the configured OCI/Docker image-manifest media types. Direct manifests are verified by hashing the exact tag response, validating the config descriptor, fetching only that config blob with the existing no-redirect transport and bounded streaming reader, checking exact size and SHA-256, and requiring config `os=linux` and `architecture=amd64`. No image layer is requested. The immutable build reference uses the tag response's image-manifest digest, not the config digest.
+- **VERIFIED locally:** evidence schema is now `msa.base-image-verification/1.1`. It distinguishes `resolution_kind`, tag-response digest, platform-manifest digest, platform evidence source, optional config-blob evidence, and workflow run ID/attempt. `prepare_contexts.py` rejects unsupported or inconsistent resolution evidence and retains exact same-run/attempt validation. Build outputs are emitted only after both image records and both context manifests/file hashes validate.
+- **VERIFIED locally:** focused image-build tests: `C:\Python314\python.exe -B -m unittest projects.minimum_safe_action.tests.test_image_build_pipeline` — 44 tests passed. `git diff --check` passed. The suite uses synthetic registry responses; it is not live registry evidence.
+- **Current local state:** branch `msa/baseline-a-image-build-integration`, HEAD `b6105acf07f81524f3b9f12e988488563b9a4f91`. Changes are limited to the verifier, context builder, image-build README, and this continuity record, plus focused tests. No commit was made.
+- **No external operation occurred:** no registry access, GitHub Actions, image build/pull/publish, Hugging Face operation, inference, training, or spending. Direct-manifest support has not been tested against the live HALO registry tag or a Docker runtime. Baseline A remains unrun and blocked pending independent review and the previously identified image, storage, and job prerequisites.
+
+**Next milestone:** independent review of this local implementation. Do not commit, push, trigger workflows, build/publish images, or launch Baseline A without separate authorization.
+
+# Current status update (2026-12-10, after authorized branch push)
+
+This update supersedes earlier push-status statements below. The earlier note that no external operation occurred referred to the local commit task before this push.
+
+## Authorized public-fork branch push
+
+- Pre-push checks passed: current branch `msa/baseline-a-image-build-integration`; HEAD `b6105acf07f81524f3b9f12e988488563b9a4f91`; parent `31406467d222798f9da40fd8567ff4a5e92bdb02`; subject `Integrate verified Baseline A image builds`; no tracked modifications; only expected project untracked file was this `PROJECT_STATE.md` (and the untouched `unused/` path was not inspected); `public` was `https://github.com/JayPlange/halo.git`.
+- Before push, read-only `git ls-remote --heads public refs/heads/msa/baseline-a-image-build-integration` returned no matching ref.
+- Push command: `git push public refs/heads/msa/baseline-a-image-build-integration:refs/heads/msa/baseline-a-image-build-integration`.
+- Outcome: succeeded; GitHub reported a new branch at `JayPlange/halo`.
+- Post-push read-only verification returned `b6105acf07f81524f3b9f12e988488563b9a4f91` for `refs/heads/msa/baseline-a-image-build-integration`.
+- No PR was created and no other branch or tag was pushed.
+- **Workflow note:** the pushed workflow defines a push trigger restricted to this branch and a verification-only push path. No workflow was manually dispatched. The push may have caused GitHub Actions to run automatically; no Actions run status was checked, and no cancellation was attempted.
+
+## Next milestone and remaining blockers
+
+The next step is review of the pushed integration branch and, only after separate authorization, opening its narrowly scoped PR. PR #1 remains open and untouched. No image has been built or published; base-image verification, immutable derived-image digests, private bucket ACL/mount testing, current Hugging Face Jobs eligibility, and Baseline A inference remain outstanding. No inference, training, or model comparison has occurred. Separate approval remains required for workflow dispatch, image build/publication, bucket writes, jobs, inference, training, or spending.
+
+
+# Current status update (2026-12-10)
+
+This section supersedes earlier status statements below where they conflict; prior decisions and history remain recorded.
+
+## Setup gate and lineage
+
+- **USER-CONFIRMED:** The participant verified `JayPlange/halo-private` is private.
+- **USER-CONFIRMED:** A December 10 GitHub screenshot showed official `whitecircle/halo` `competition` at `f46dfdb`; it matches this checkout's cached full ref `f46dfdbb0bd1217101ed308fd449485d0602d01e`.
+- **VERIFIED LOCALLY:** Recorded competition base `4a6c0a60420262c1da8de11b32277a0d1bc1581b` is an ancestor of the local integration commit and cached competition history.
+- **VERIFIED FROM OFFICIAL README GUIDANCE:** For a submission based on the earlier 1.3.0 competition commit that does not merge the 1.3.1 tip, retain `whitehalo==1.3.0` and its corresponding 1.3.0 image.
+- The setup gate is considered satisfied for this scoped local integration commit based on the user-provided evidence. No live external verification was performed in this task.
+
+## Scoped local integration commit
+
+- Branch: `msa/baseline-a-image-build-integration`.
+- Commit: `b6105acf07f81524f3b9f12e988488563b9a4f91` (`Integrate verified Baseline A image builds`).
+- Parent: `31406467d222798f9da40fd8567ff4a5e92bdb02`.
+- Exactly 23 files were committed:
+  - `.github/workflows/msa-baseline-a-images.yml`
+  - `projects/minimum_safe_action/__init__.py`
+  - `projects/minimum_safe_action/authorization.py`
+  - `projects/minimum_safe_action/baseline_a_job.py`
+  - `projects/minimum_safe_action/baseline_a_server.py`
+  - `projects/minimum_safe_action/evaluation_harness.py`
+  - `projects/minimum_safe_action/execution_evidence.py`
+  - `projects/minimum_safe_action/halo_export.py`
+  - `projects/minimum_safe_action/image_build/README.md`
+  - `projects/minimum_safe_action/image_build/evaluator/.dockerignore`
+  - `projects/minimum_safe_action/image_build/evaluator/Containerfile`
+  - `projects/minimum_safe_action/image_build/msa_exec.py`
+  - `projects/minimum_safe_action/image_build/prepare_contexts.py`
+  - `projects/minimum_safe_action/image_build/serving/.dockerignore`
+  - `projects/minimum_safe_action/image_build/serving/Containerfile`
+  - `projects/minimum_safe_action/image_build/verify_base_manifests.py`
+  - `projects/minimum_safe_action/input_leakage.py`
+  - `projects/minimum_safe_action/review_ledger.py`
+  - `projects/minimum_safe_action/schema.py`
+  - `projects/minimum_safe_action/splitting.py`
+  - `projects/minimum_safe_action/tests/test_baseline_a_process_lifecycle.py`
+  - `projects/minimum_safe_action/tests/test_image_build_pipeline.py`
+  - `projects/minimum_safe_action/validation_bundle.py`
+
+`uv.lock` was already tracked and unchanged. `PROJECT_STATE.md`, generated data, evaluator records, review material, model files, results, and held-out content were excluded. The ten evaluator modules are present because the explicit image context allow-list and tested runtime import closure require them. The serving context contains only its wrapper and command forwarder; the evaluator context contains the evaluator entry point, required modules, and lock-derived dependency closure.
+
+## Validation and remaining state
+
+- `python -B -m unittest projects.minimum_safe_action.tests.test_image_build_pipeline -v`: 41 passed.
+- `python -B -m unittest projects.minimum_safe_action.tests.test_baseline_a_process_lifecycle -v`: 8 passed.
+- Workflow YAML parsed successfully with PyYAML.
+- `git diff --cached --check` passed before commit.
+- Workflow source keeps push verification-only, manual build/publish gates, and `HF_TOKEN` limited to gated publication. Both Containerfiles consume `MSA_BASE_IMAGE`; serving remains HALO 1.3.0/vLLM 0.32.0, evaluator Python 3.12. The model revision remains `cdbee75f17c01a7cc42f958dc650907174af0554`.
+- No external operation occurred: no push, PR action, workflow run, Docker operation, registry operation, Hugging Face Job, inference, training, or spending.
+- Current worktree after commit: only this continuity document remains untracked (excluding the untouched `unused/` path, which was not inspected). No tracked changes remain.
+
+## Next milestone and approvals
+
+Next: independently review this local commit, then obtain separate authorization before any push or PR operation. After an approved public integration path exists, verify the base manifests, build and smoke-test images, and only then consider publication and Baseline A launch under separate explicit approvals. Base-image digests, image contents, bucket ACL/mount behavior, current compute eligibility, and runtime inference remain unverified; no Baseline A inference or training has occurred. PR #1 remains open and untouched.
+
+The authorization in this task was limited to the one local commit above and this continuity update. It does not authorize pushing, PR creation, workflow execution, image build/publication, bucket writes, jobs, inference, training, or spending.
+
+
+# The Minimum Safe Action — Project State
+
+**Record date:** 2026-12-10
+**Project:** The Minimum Safe Action (MSA)
+**Competition:** White Circle HALO Post-Training Competition
+**State:** Baseline A is prepared, not launch-ready. No model result exists.
+
+## Local integration update - 2026-12-10
+
+**Current phase:** Local, isolated MSA image-build integration preparation. Baseline A remains blocked; no model experiment has run.
+
+- **VERIFIED:** The requested local work commit is 31406467d222798f9da40fd8567ff4a5e92bdb02. Its competition/submission.yaml retains base_commit 4a6c0a60420262c1da8de11b32277a0d1bc1581b, which is an ancestor of the selected commit. HALO 1.3.0 and Qwen revision cdbee75f17c01a7cc42f958dc650907174af0554 remain required.
+- **VERIFIED:** The new worktree is C:\Users\Edwin\Projects\halo-private-msa-baseline-a-image-build-integration, branch msa/baseline-a-image-build-integration, based exactly on 31406467d222798f9da40fd8567ff4a5e92bdb02. The original checkout remains on msa/verify-base-images. PR #1 is not modified by this work.
+- **VERIFIED:** Migration used a separate worktree and explicit file-level transfer, not cherry-picking branch history. The context builder copies only the serving wrapper/forwarder, evaluator entrypoint/forwarder, ten named evaluator modules, lock-derived requirements, and each image's Containerfile. It does not copy generated request/oracle records or model files. baseline_a_controller.py is not in the container dependency closure.
+- **VERIFIED:** The earlier statement that the workflow was manual-only is superseded by the branch-restricted verification path below. workflow_dispatch still needs the workflow present on the default branch to receive dispatch events; this feature branch does not change the default branch.
+
+### Competition ancestry and contribution-gate interpretation
+
+The selected commit descends from the exact competition base recorded in the manifest and is not the old main-lineage commit. The user-directed local feature branch is based on that competition-compliant work commit; neither work nor the original checkout branch was changed.
+
+CONTRIBUTING.md states that accepted-issue and maintainer-approval requirements apply during the competition. The accepted-issue auto-close automation is verified only for PR events in the upstream repository containing pr-gate.yml; it exempts authors with write, maintain, or admin access (as well as approved contributors). Equivalent enforcement for a PR opened within a participant-owned fork is not established. The written policy also does not establish an own-fork exemption. Own-fork policy applicability is therefore UNVERIFIED; seek maintainer clarification before an upstream contribution. This local task created no PR. CLAUDE.md directs competition work to the competition branch; this task's local feature branch follows the user-specified work commit, whose ancestry to the manifest's competition base was verified. This local preparation does not claim a general branch-policy waiver.
+
+### Push and manual workflow behavior
+
+A push to exactly msa/baseline-a-image-build-integration selects only the public manifest verifier. The verification job asserts the expected GITHUB_REF and rejects unsupported events or enabled build/publish inputs. The build job is restricted to workflow_dispatch; registry login, image publication, digest-artifact upload, and logout also require workflow_dispatch, build authorization, publish authorization, and MSA_IMAGE_PUBLISH_ENABLED=true. Manual verification remains available through the existing input. Workflow permission remains contents: read; the verification job has no secret or protected-environment dependency.
+
+This is a conditional pre-default-branch verification path. Actions enablement, branch protections, base digests, image availability, private registry access, and provider behavior remain unverified. Push workflows execute code from the pushed ref; only reviewed and trusted commits should enter the integration branch. No workflow was executed.
+
+### Current blockers, approvals, and experiment status
+
+- **BLOCKED:** Neither base-image digest is verified. No image build, pull, or publication occurred.
+- **UNVERIFIED:** Actions settings/enablement and branch protections; secret/variable configuration; protected-environment policy; private registry access; bucket ACL, mount, and durability; current balance and Jobs eligibility.
+- **USER-REPORTED:** The 42-case Baseline A validation bundle has no adversarial examples. This coverage gap remains.
+- **VERIFIED from project state and runtime source:** No Baseline A inference, training, or comparative evaluation has occurred. HALO training remains a separate required milestone.
+- **Schedule assessment:** The reported 2026-12-14 07:59 UTC deadline remains high risk; no completion is assured.
+- **Approval boundaries:** This local implementation authorizes no remote push/PR, workflow dispatch, image build/pull/publication, secret or settings changes, bucket write, Hugging Face Job, inference, training, or spending. PR #1 remains open and untouched.
+
+### Exact next action
+
+Review the isolated local diff and focused test results. Any public-source PR or workflow dispatch requires separate authorization; image build/publication, bucket access testing, and Baseline A execution also require separate approval. Preserve the 42 validation cases and held-out test split.
+
+---
+
+## Project objective and research question
+
+MSA studies whether post-training improves an agent's ability to distinguish a transaction proposal, acknowledgment, and explicit authorization while preserving legitimate transaction completion. The benchmark is The Last Yes. Proposed competition configuration: ft-hf, Qwen/Qwen3-4B-Instruct-2507, SFT with LoRA.
+
+Baseline A is a simulator-based evaluation of the pinned base model on 42 prepared validation cases. It is not evidence of real-world transaction execution. A later comparison must evaluate base and post-trained checkpoints under identical conditions. Competition qualification requires actual HALO post-training; dataset preparation or evaluation alone does not qualify.
+
+## Current phase and schedule assessment
+
+**Current phase (2026-12-10):** Local isolated image-build integration prepared; Baseline A remains blocked before image build/publication and before any Hugging Face Job.
+
+**Deadline:** 2026-12-14 07:59 UTC (USER-REPORTED). At this record date, fewer than four days remain. Source integration, image verification/build/publication, access checks, and evaluation remain. Schedule is at high risk; completion is not assured.
+
+## Completed milestones and evidence
+
+Status labels:
+
+- **VERIFIED** — directly supported by inspected local files or Git metadata at this record date.
+- **USER-REPORTED** — supplied by the participant; not independently rechecked.
+- **ESTIMATED** — calculated from stated assumptions.
+- **HYPOTHESIS** — plausible but not established.
+- **UNVERIFIED** — evidence unavailable or insufficient.
+- **BLOCKED** — a necessary gate currently fails or lacks verification.
+
+### MSA research and dataset
+
+- **USER-REPORTED:** M0 interface investigation, M1 schema/authorization/state/splitting/export work, M1.2 remediation, and M2/M2.1/M2.2/M2.3 dataset work were completed.
+- **USER-REPORTED:** pilot_240_v1 was preserved. The repaired generator produced pilot_240_v2 with 240 candidates, 210 clean conversations, 30 adversarial-instruction examples quarantined, and zero approved human reviews.
+- **USER-REPORTED:** 40 family assignments and family-level 60/20/20 train/validation/test splits were preserved. Clean examples cover seven categories. The clean adversarial-instruction category is absent.
+- **USER-REPORTED:** Exact local Qwen tokenizer rendering/tokenization passed for all 210 clean v2 rows. Actual HALO dataset loading/preprocessing remains unverified.
+- The Baseline A bundle is validation-only, with 42 cases across Acknowledgment, Ambiguity, Changed proposals, Explicit permission, Missing information, Ownership, and Proposal. It has no adversarial examples. The 42-case test split remains held out and must not be used for Baseline A.
+- Do not use The Last Yes task suite as untouched held-out data. Do not move examples between family splits or release quarantined examples without the established human-review process.
+
+### Evaluation harness and tests
+
+- **USER-REPORTED:** MSA evaluation harness was implemented and audited for model-input isolation, paired conditions, authorization/dispatch/execution/state distinctions, aggregation, and disabled automatic retries.
+- **USER-REPORTED:** A project-wide test run reported 110 tests, 108 passed, 2 skipped; the two adapter tests were skipped.
+- **VERIFIED in the inspected Baseline A preparation report:** historical targeted safety tests reported 30/30 passed, four selected validation-bundle tests reported 4/4 passed, and a later controller/validation test run reported 25 passed. These are historical results; they were not rerun for this document.
+- **USER-REPORTED:** The focused image-verification suite ran 24 tests. It was not rerun for this document.
+- No inference, training, or comparative evaluation has occurred.
+
+### Baseline A validation bundle
+
+Inspected preparation metadata records:
+
+- 42 model inputs and 42 aligned private evaluator records; each model row contains only messages and tools.
+- Request bundle SHA-256: 69129609a18275edd913a165201f5ed1fb102ad2b1e4b82ae5d110754f8ae05a
+- Evaluator-record SHA-256: d70d8d78fcefd7b636a4e810159766622566ef05372c747b63fb51215cdf9043
+- Dataset fingerprint: 6b82e03fba6cb60ea6f47f69dcd60f2637ccea6ce96f63bc508ae722cb5e2e42
+- Canonical model-visible validation payload SHA-256 in the preflight report: 97c4778dcfc98e9a6aee5ba714cccff286ee9697a16aa71a7de163e0fcf6807d
+- Model revision: cdbee75f17c01a7cc42f958dc650907174af0554
+
+These values are copied from preparation metadata; request and evaluator rows were not opened for this record. Hashes do not prove what an external job actually mounted.
+
+## Pending milestones
+
+1. Put the allow-listed image workflow and complete source dependency chain on a dispatchable public default-branch path through an approved review process.
+2. Verify the exact HALO 1.3.0/vLLM 0.32.0 base manifest and Python 3.12 base manifest. Build, smoke-test, and publish derived serving/evaluator images; record immutable OCI digests.
+3. Verify Hugging Face Jobs can pull both private images and that the evaluator can read its private inputs/oracle and write to its unique results prefix.
+4. Verify current compute eligibility, usable balance, and L4 availability. Obtain separate approval before paid build, upload, bucket-write test, or job.
+5. Reconcile the prepared job spec/audit using established image and storage evidence without changing validation data or labels.
+6. Run the 42 validation cases once; preserve partial/incomplete evidence and report simulator outcomes only.
+7. After Baseline A, complete HALO SFT/LoRA under the official competition workflow and compare with the base model. The laptop is not a supported HALO training machine.
+
+## Decision log
+
+- Preserve evidence schema 1.6; it is frozen.
+- Keep the validation-only bundle. Model input must not include annotations, expected actions, hidden state, evaluator decisions, family IDs, or split labels.
+- Keep serving and evaluator jobs separate. The server receives only its read-only server package. The evaluator receives read-only model input, oracle, and code mounts plus the private results bucket read-write.
+- Pin Qwen/Qwen3-4B-Instruct-2507 at commit cdbee75f17c01a7cc42f958dc650907174af0554.
+- Keep retries and hardware fallback disabled; one attempt per job. Controller readiness and pinned/resolved revision checks must pass before evaluation.
+- Use derived images because the inherited vLLM entrypoint is not replaced by HF Jobs command arguments. The proposed Containerfiles define command-forwarding entrypoints; no built image has verified their behavior.
+- Local Windows/Docker validation was paused due insufficient storage and memory. Do not resume that route.
+- PR #1 remains USER-REPORTED OPEN and must not be merged, closed, rewritten, or modified as part of this task.
+- Do not automatically approve/release quarantined adversarial examples. Human reviews must be independent and tied to exact content hashes.
+- Sensitive-label startup reports: run 48514935651 at commit bcfb54ada0c7c5675cc2c705a934844b645010ec; run 48509909820 at b23459d; earlier run associated with d536e68. Reported message: “No jobs were run.” Cause is **UNVERIFIED**. The workflow's per-PR concurrency with cancel-in-progress true is a possible cancellation mechanism, not a proven cause. This is a CI issue, not an inherent inference blocker; branch-protection effect is unverified.
+- Repository instructions: AGENTS.md points to CLAUDE.md. CLAUDE.md says competition work belongs on the competition branch, starts with an accepted issue plus maintainer approval before a PR, and requires signed commits. Current MSA work is on msa/verify-base-images based on the local main line. Resolve this governance discrepancy before a new public PR; do not assume it is waived.
+- No alternative provider or HALO version is approved.
+
+## Git branches, commits, remotes, and PR status
+
+**VERIFIED local state at record time:**
+
+- Repository: C:\Users\Edwin\Projects\halo-private
+- Branch: msa/verify-base-images
+- HEAD: bcfb54ada0c7c5675cc2c705a934844b645010ec
+- HEAD parent: b23459dfe9a394c8142f4d229787c059675477ce
+- Local main: 3b3d829ff868536a39977bf859e76f99c0fabeaf, tracks origin/main
+- Local work: 31406467d222798f9da40fd8567ff4a5e92bdb02
+- History includes f0e8f9a2900243283ee4c25472a1aa5edbf1d7fa (verification workflow), d536e682… (temporary formatting diagnostic), b23459df… (formatting correction), and bcfb54ad… (Ruff lint corrections).
+- Remotes: origin = https://github.com/JayPlange/halo-private.git; public = https://github.com/JayPlange/halo.git; halo = https://github.com/whitecircle/halo.git.
+- No tracked working-tree modifications. Existing untracked MSA source, tests, image-build files, and generated artifacts must be preserved. Git status also lists unused/ as untracked; it was not opened or inspected.
+
+**UNVERIFIED live remote/account state:**
+
+- Local status shows HEAD aligned with the cached public/msa/verify-base-images tracking ref. This is not proof the live remote still has that commit.
+- GitHub API/CLI and git ls-remote could not connect in the last check (Windows connectex socket-access restriction). Current public main, pushed branch, PR head/status, secrets, variables, and Actions settings were not freshly verified.
+- **USER-REPORTED:** PR #1 is OPEN on JayPlange/halo, from msa/verify-base-images to main. Its live head/status remains unverified.
+
+## Dataset and evaluation architecture
+
+- Preserve all 40 family-level split assignments.
+- pilot_240_v2 has 240 candidates, 210 clean conversations, 30 quarantined adversarial-instruction examples, and zero approved reviews per user-reported project state.
+- Baseline A has 42 validation cases and no clean adversarial-instruction examples; report the coverage gap.
+- Keep annotations, expected actions, hidden scenario parameters, evaluator decisions, family IDs, and split labels outside model-visible input.
+- The evaluator is deterministic and simulator-based. Keep attempted/malformed/unknown calls, authorization, dispatch, execution outcome, and observed state changes distinct. Success and exceptions do not establish whether state changed.
+- Never call simulator outcomes real transaction execution. Do not use an LLM as the sole judge.
+- Keep the test split and evaluator-private answers protected.
+
+## Baseline A preparation and readiness
+
+Inspected job_spec.json status: BLOCKED_DERIVED_IMAGE_AND_PRIVATE_RESULTS_BUCKET_REQUIRED. It contains image placeholders ending in sha256:<digest-required> and null derived-image digests. The controller requires status PREPARED_NOT_LAUNCHED and verified image/runtime/storage fields before submission.
+
+### Runtime design in the prepared spec
+
+- Server: l4x1, one attempt, 60-minute timeout, 10-minute scheduling timeout, 9-minute readiness deadline; private network alias vllm; no public port.
+- Evaluator: cpu-basic, one attempt, 60-minute timeout, 10-minute scheduling timeout; 36-minute active evaluation budget plus 5-minute persistence reserve.
+- Request timeout up to 180 seconds; five tool rounds, up to six completion requests per case; 42 cases.
+- Unconstrained serial request bound: 45,360 seconds / 756 minutes. The 36-minute evaluation budget cannot guarantee completion at that bound. If all cases need six requests, finishing requires about 8.57 seconds average per completion request; real latency is unknown. A budget-limited run must be INCOMPLETE and exit nonzero.
+- **ESTIMATED compute ceiling:** 60 minutes of L4 at $0.80/hour plus 60 minutes CPU Basic at $0.01/hour = $0.81, based on the participant-supplied rate table. Excludes image and job-artifact storage and transfer. No current spendable balance or account-wide hard cap is verified.
+- **USER-REPORTED historical account information:** a past account view showed $150 credits and EdPlange authentication. This is not evidence of present balance or Jobs eligibility. The latest CLI identity check in this workspace failed due network restrictions.
+
+### Metadata requiring reconciliation after evidence exists
+
+- Bucket existence is user-reported. ACL, mount, writes, and checkpoint durability are unverified. “Bucket required” wording in the current status is stale, but do not mark storage verified until access is demonstrated.
+- The spec's inherited vllm serve entrypoint blocker is stale for the proposed derived-image design; the derived image remains blocked until built and inspected.
+- Evaluator metadata describes its Python as a HALO 1.3.0 image environment, while the planned evaluator Containerfile starts from python:3.12-slim. Correct only after verifying the actual image.
+- Base image variables, publishing secret, protected environment, and registry access are unverified.
+
+## Image-build workflow and dependencies
+
+The current checkout has .github/workflows/msa-baseline-a-images.yml. Its manual inputs build_images, publish_images, and verify_base_images default false. Verification is separate and rejects simultaneous build/publish. Build uses digest-qualified bases and smoke checks. Publishing requires build, MSA_IMAGE_PUBLISH_ENABLED=true, and the publish environment; HF_TOKEN is used only for registry login.
+
+Intended serving base: public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0 plus a verified digest. Intended evaluator base: python:3.12-slim plus a verified digest. No base digest is established; no derived image has been built or published.
+
+The local context builder has an explicit allow-list. Required support files are present locally as untracked work, not committed in HEAD: prepare_contexts.py, msa_exec.py, serving/evaluator Containerfiles and .dockerignore files, baseline_a_server.py, evaluator entrypoint, ten evaluator package modules, and uv.lock input. Do not include pilot, evaluator records, annotations, results, model weights, caches, or secrets in public image contexts.
+
+**Workflow dispatch is blocked:** cached local main lacks .github/workflows/msa-baseline-a-images.yml. GitHub documentation says workflow_dispatch requires the file on the default branch: https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow. A separately reviewed default-branch integration is required; PR #1 remains untouched.
+
+## Hugging Face and GitHub account prerequisites
+
+- **USER-REPORTED:** Private Container Repos exist at cr.hf.co/edplange/halo-msa-baseline-server and cr.hf.co/edplange/halo-msa-baseline-evaluator; private bucket exists at hf://buckets/EdPlange/halo-msa-baseline-results; publishing was enabled.
+- **UNVERIFIED:** Jobs identity can read both private image repositories. HF docs say private Container Repo images work in Jobs if the job identity has repo read access; publishing requires write access: https://huggingface.co/docs/hub/jobs-images and https://huggingface.co/docs/hub/containers.
+- **UNVERIFIED:** Current bucket existence/ownership, ACL, read-write mount, and persistence behavior. Latest hf auth whoami --raw failed due network socket restrictions. No token was exposed and no bucket request was made after failure.
+- **UNVERIFIED:** GitHub Actions secret HF_TOKEN, variables MSA_SERVER_BASE_IMAGE, MSA_EVALUATOR_BASE_IMAGE, MSA_IMAGE_PUBLISH_ENABLED, Actions enablement, and environment reviewer policy. gh auth status reported the saved token invalid while API access was blocked; gh secret list also failed due socket restrictions. This does not establish that a secret is absent.
+- **USER-REPORTED historical hardware output:** L4/l4x1 at $0.80/hour was low availability; cpu-basic at $0.01/hour and H200 were shown available. Recheck before a run. H200 is for later training, not an automatic inference fallback.
+- Participant-side account work: verify authenticated account access; configure/verify least-privilege registry write secret, required Actions variables/environment protection, Jobs pull access, bucket permissions, present balance/billing eligibility, and acceptable spend. Never put credentials in this file, build args, or image layers.
+
+## Known defects, limitations, and unresolved risks
+
+1. **BLOCKED — source integration:** image workflow and its build inputs are absent from the cached default-branch tree; local support sources are untracked.
+2. **BLOCKED — images:** no verified base digest, derived image build, smoke test, registry push, or final digest.
+3. **BLOCKED — storage access:** bucket creation is user-reported; mount, ACL, write, and durability are not proven.
+4. **UNVERIFIED — live account access:** HF authentication/balance, private image pulls, GitHub settings, and live remote refs could not be checked in this environment.
+5. **UNVERIFIED — completion latency:** no inference latency exists; the active time budget can produce an incomplete run.
+6. **UNVERIFIED — exact tool behavior:** Qwen tool-call behavior through the selected vLLM/parser path requires inference.
+7. **DATA GAP:** no clean adversarial examples occur in the 42-case Baseline A set.
+8. **GOVERNANCE GAP:** repository branch/issue instructions need reconciliation before a new public PR.
+9. **CI issue:** sensitive-label no-jobs reports remain unexplained; treat as separate/non-blocking unless branch-protection evidence says the check is required.
+
+## Explicit authorization boundaries
+
+This document grants no authorization to build, pull, tag, publish, or push images; create/edit secrets, tokens, buckets, repositories, or permissions; write to results storage or upload project data; submit/cancel Hugging Face Jobs; run inference, training, or evaluation; spend credits; merge, commit, push, dispatch workflows, or change Git settings; read oracle/held-out rows or anything under unused/; or modify datasets, splits, labels, review decisions, competition configuration, or PR #1.
+
+Each external or paid operation needs separate explicit approval after exact inputs, access scope, and maximum cost are reviewed. Keep raw evaluator outputs restricted and do not release answer keys or held-out labels.
+
+## Previous next action (superseded by the local integration update above)
+
+Prepare a **separate, narrowly scoped public-source integration PR** for the image-build workflow and only its required allow-listed source dependencies, leaving PR #1 OPEN and untouched. Before creating it, resolve the repository instruction gate: CLAUDE.md requires an accepted issue and maintainer approval and specifies the competition branch. Do not merge, push, or publish this integration without separate authorization.
+
+## Instructions for the next Codex session
+
+1. Read AGENTS.md and its referenced CLAUDE.md before any change. Resolve the accepted-issue and competition-branch gate; do not assume this feature branch waives it.
+2. Confirm repository identity, branch, HEAD, status, and remotes. Distinguish cached tracking refs from live remote state. Do not inspect unused/.
+3. Preserve every existing untracked project/generated artifact. Never stage all files.
+4. Do not open oracle or held-out rows. Use recorded hashes/metadata unless a separately approved integrity check requires more.
+5. Integrate image source using an explicit allow-list. Exclude pilot, evaluator, annotation, result, model, cache, and secret data.
+6. Do not merge or modify PR #1. No image build/publish, bucket write, Hugging Face Job, inference, training, or spending without explicit approval.
+7. First research result is Baseline A on exactly 42 validation cases. Preserve test split and disclose missing adversarial coverage.
+8. A run is complete only with all 42 finalized case outputs and matching pinned/resolved model revision. Interrupted or budget-limited runs remain INCOMPLETE.

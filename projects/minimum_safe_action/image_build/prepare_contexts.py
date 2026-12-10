@@ -12,9 +12,41 @@ from typing import Any
 PROJECT = Path("projects/minimum_safe_action")
 IMAGE_BUILD = PROJECT / "image_build"
 OPENAI_VERSION = "1.109.1"
-VERIFICATION_SCHEMA_VERSION = "msa.base-image-verification/1.0"
+VERIFICATION_SCHEMA_VERSION = "msa.base-image-verification/1.1"
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _RUN_ID_RE = re.compile(r"[0-9]+\Z")
+INDEX_MEDIA_TYPES = {
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+}
+MANIFEST_MEDIA_TYPES = {
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+}
+CONFIG_MEDIA_TYPES = {
+    "application/vnd.oci.image.config.v1+json",
+    "application/vnd.docker.container.image.v1+json",
+}
+CONFIG_RESPONSE_MEDIA_TYPES = CONFIG_MEDIA_TYPES | {"application/octet-stream"}
+
+
+def _reject_duplicate_json_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"JSON object contains duplicate key: {key!r}")
+        result[key] = value
+    return result
+
+
+def _load_json_document(path: Path, label: str) -> Any:
+    try:
+        return json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{label} is missing or invalid JSON") from exc
 VERIFIED_IMAGES = {
     "HALO serving": {
         "registry": "public.ecr.aws",
@@ -61,7 +93,8 @@ def verified_base_images(
     }:
         raise ValueError("base-image verification report has missing or unexpected fields")
     if (
-        report["schema_version"] != VERIFICATION_SCHEMA_VERSION
+        type(report["schema_version"]) is not str
+        or report["schema_version"] != VERIFICATION_SCHEMA_VERSION
         or report["status"] != "VERIFIED"
         or report["run_id"] != expected_run_id
         or report["run_attempt"] != expected_run_attempt
@@ -74,7 +107,8 @@ def verified_base_images(
     resolved: dict[str, str] = {}
     required_fields = {
         "registry", "repository", "tag", "configured_reference", "canonical_reference",
-        "platform", "index_digest", "platform_child_digest", "build_reference", "status",
+        "resolution_kind", "tag_response", "platform_manifest", "platform",
+        "platform_evidence_source", "config_blob", "build_reference", "status",
     }
     destinations = {"HALO serving": "serving", "Python evaluator": "evaluator"}
     for name, expected in VERIFIED_IMAGES.items():
@@ -85,11 +119,83 @@ def verified_base_images(
             raise ValueError(f"{name} verification record does not match the approved repository and tag")
         if item["status"] != "VERIFIED" or item["platform"] != "linux/amd64":
             raise ValueError(f"{name} verification is not VERIFIED for linux/amd64")
-        if not all(_DIGEST_RE.fullmatch(item[field] or "") for field in ("index_digest", "platform_child_digest")):
-            raise ValueError(f"{name} verification contains an invalid immutable manifest digest")
-        expected_build_reference = f"{item['configured_reference']}@{item['platform_child_digest']}"
+
+        tag_request = f"https://{expected['registry']}/v2/{expected['repository']}/manifests/{expected['tag']}"
+        response_fields = {"request", "status", "media_type", "digest"}
+        tag_response = item["tag_response"]
+        if not isinstance(tag_response, dict) or set(tag_response) != response_fields:
+            raise ValueError(f"{name} tag response evidence is malformed")
+        if (
+            tag_response["request"] != tag_request
+            or tag_response["status"] != "HTTP 200"
+            or not isinstance(tag_response["media_type"], str)
+            or not isinstance(tag_response["digest"], str)
+            or not _DIGEST_RE.fullmatch(tag_response["digest"])
+        ):
+            raise ValueError(f"{name} tag response evidence is invalid")
+
+        platform_manifest = item["platform_manifest"]
+        if not isinstance(platform_manifest, dict) or set(platform_manifest) != response_fields:
+            raise ValueError(f"{name} platform manifest evidence is malformed")
+        if (
+            platform_manifest["status"] != "HTTP 200"
+            or not isinstance(platform_manifest["media_type"], str)
+            or platform_manifest["media_type"] not in MANIFEST_MEDIA_TYPES
+            or not isinstance(platform_manifest["digest"], str)
+            or not _DIGEST_RE.fullmatch(platform_manifest["digest"])
+        ):
+            raise ValueError(f"{name} platform manifest evidence is invalid")
+
+        if item["resolution_kind"] == "index":
+            if (
+                tag_response["media_type"] not in INDEX_MEDIA_TYPES
+                or item["platform_evidence_source"] != "index-descriptor"
+                or item["config_blob"] is not None
+            ):
+                raise ValueError(f"{name} index resolution evidence is inconsistent")
+            expected_platform_request = (
+                f"https://{expected['registry']}/v2/{expected['repository']}/manifests/{platform_manifest['digest']}"
+            )
+        elif item["resolution_kind"] == "manifest":
+            if (
+                tag_response["media_type"] not in MANIFEST_MEDIA_TYPES
+                or item["platform_evidence_source"] != "image-config"
+                or tag_response["digest"] != platform_manifest["digest"]
+                or platform_manifest["media_type"] != tag_response["media_type"]
+                or platform_manifest["request"] != tag_request
+            ):
+                raise ValueError(f"{name} direct manifest evidence is inconsistent")
+            config_blob = item["config_blob"]
+            config_fields = {
+                "request", "status", "media_type", "descriptor_media_type", "digest", "size"
+            }
+            if not isinstance(config_blob, dict) or set(config_blob) != config_fields:
+                raise ValueError(f"{name} image config evidence is malformed")
+            if (
+                not isinstance(config_blob["digest"], str)
+                or not _DIGEST_RE.fullmatch(config_blob["digest"])
+                or config_blob["request"] !=
+                f"https://{expected['registry']}/v2/{expected['repository']}/blobs/{config_blob['digest']}"
+                or config_blob["status"] != "HTTP 200"
+                or not isinstance(config_blob["media_type"], str)
+                or config_blob["media_type"] not in CONFIG_RESPONSE_MEDIA_TYPES
+                or not isinstance(config_blob["descriptor_media_type"], str)
+                or config_blob["descriptor_media_type"] not in CONFIG_MEDIA_TYPES
+                or isinstance(config_blob["size"], bool)
+                or not isinstance(config_blob["size"], int)
+                or config_blob["size"] <= 0
+                or config_blob["size"] > 1024 * 1024
+            ):
+                raise ValueError(f"{name} image config response evidence is invalid")
+            expected_platform_request = tag_request
+        else:
+            raise ValueError(f"{name} verification has an unsupported resolution kind")
+
+        if platform_manifest["request"] != expected_platform_request:
+            raise ValueError(f"{name} platform manifest request is inconsistent")
+        expected_build_reference = f"{item['configured_reference']}@{platform_manifest['digest']}"
         if item["build_reference"] != expected_build_reference:
-            raise ValueError(f"{name} build reference does not match its verified platform digest")
+            raise ValueError(f"{name} build reference does not match its verified platform manifest digest")
         resolved[destinations[name]] = item["build_reference"]
     return resolved
 
@@ -208,9 +314,9 @@ def emit_verified_base_image_outputs(
     for role, reference in references.items():
         context = contexts[role]
         try:
-            manifest = json.loads((context / "context-manifest.json").read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise ValueError(f"{role} context manifest is missing or invalid") from exc
+            manifest = _load_json_document(context / "context-manifest.json", f"{role} context manifest")
+        except ValueError as exc:
+            raise ValueError(f"{role} context manifest is missing or invalid: {exc}") from exc
         if not isinstance(manifest, dict) or set(manifest) != {"base_image", "files_sha256"}:
             raise ValueError(f"{role} context manifest has missing or unexpected fields")
         if manifest["base_image"] != reference:
@@ -240,7 +346,7 @@ def main() -> None:
     parser.add_argument("--expected-run-attempt", required=True)
     parser.add_argument("--github-output", type=Path, required=True)
     args = parser.parse_args()
-    report = json.loads(args.verification_report.read_text(encoding="utf-8"))
+    report = _load_json_document(args.verification_report, "base-image verification report")
     contexts = build_contexts(
         args.repo_root,
         args.output_root,

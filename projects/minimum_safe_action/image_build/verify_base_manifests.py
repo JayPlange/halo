@@ -30,6 +30,10 @@ MANIFEST_TYPES = {
     "application/vnd.oci.image.manifest.v1+json",
     "application/vnd.docker.distribution.manifest.v2+json",
 }
+CONFIG_TYPES = {
+    "application/vnd.oci.image.config.v1+json",
+    "application/vnd.docker.container.image.v1+json",
+}
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 MAX_METADATA_RESPONSE_BYTES = 1024 * 1024
 _READ_CHUNK_BYTES = 64 * 1024
@@ -80,7 +84,7 @@ class ManifestVerificationError(RuntimeError):
     """Raised when registry metadata cannot prove the expected immutable manifests."""
 
 
-VERIFICATION_SCHEMA_VERSION = "msa.base-image-verification/1.0"
+VERIFICATION_SCHEMA_VERSION = "msa.base-image-verification/1.1"
 
 
 def _media_type(headers) -> str:
@@ -135,12 +139,39 @@ def _read_limited(response, *, limit: int = MAX_METADATA_RESPONSE_BYTES) -> byte
             raise ManifestVerificationError("registry response exceeds the metadata size limit")
 
 
-def _fetch_json(
+def _reject_duplicate_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ManifestVerificationError("registry JSON contains duplicate object keys")
+        result[key] = value
+    return result
+
+
+def _reject_nonfinite_json(value):
+    raise ManifestVerificationError(f"registry JSON contains unsupported numeric constant: {value}")
+
+
+def _parse_json_object(body: bytes, label: str) -> dict:
+    try:
+        parsed = json.loads(
+            body.decode("utf-8"),
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_nonfinite_json,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ManifestVerificationError(f"{label} is not valid UTF-8 JSON") from exc
+    if not isinstance(parsed, dict):
+        raise ManifestVerificationError(f"{label} JSON must be an object")
+    return parsed
+
+
+def _fetch_bytes(
     url: str,
     headers: dict[str, str],
     *,
     expected_media_types: set[str] | None = None,
-):
+) -> tuple[bytes, str, str | None, str]:
     request = urllib.request.Request(url, headers={"User-Agent": "MSA-readonly-manifest-verifier/1.0", **headers})
     try:
         response = _open_response(request, timeout=20)
@@ -177,13 +208,89 @@ def _fetch_json(
             raise ManifestVerificationError(f"unexpected registry response media type: {media or '<missing>'}")
         body = _read_limited(response)
         digest = response.headers.get("Docker-Content-Digest")
-    try:
-        parsed = json.loads(body)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ManifestVerificationError("registry response is not valid JSON") from exc
-    if not isinstance(parsed, dict):
-        raise ManifestVerificationError("registry response JSON must be an object")
-    return parsed, media, digest, body
+    return body, media, digest, "HTTP 200"
+
+
+def _fetch_json(
+    url: str,
+    headers: dict[str, str],
+    *,
+    expected_media_types: set[str] | None = None,
+):
+    body, media, digest, _ = _fetch_bytes(url, headers, expected_media_types=expected_media_types)
+    return _parse_json_object(body, "registry response"), media, digest, body
+
+
+def _validate_descriptor(
+    descriptor: object,
+    label: str,
+    *,
+    allowed_media_types: set[str] | None,
+    min_size: int = 1,
+    max_size: int | None,
+):
+    if not isinstance(descriptor, dict):
+        raise ManifestVerificationError(f"{label} descriptor must be an object")
+    media_type = descriptor.get("mediaType")
+    digest = descriptor.get("digest")
+    size = descriptor.get("size")
+    if not isinstance(media_type, str) or not media_type:
+        raise ManifestVerificationError(f"{label} descriptor is missing a media type")
+    if allowed_media_types is not None and media_type not in allowed_media_types:
+        raise ManifestVerificationError(f"{label} descriptor has an unsupported media type")
+    if not isinstance(digest, str) or not DIGEST_RE.fullmatch(digest):
+        raise ManifestVerificationError(f"{label} descriptor has an invalid SHA-256 digest")
+    if isinstance(size, bool) or not isinstance(size, int) or size < min_size:
+        raise ManifestVerificationError(f"{label} descriptor size must be at least {min_size}")
+    if max_size is not None and size > max_size:
+        raise ManifestVerificationError(f"{label} descriptor exceeds the metadata size limit")
+    return media_type, digest, size
+
+
+def _verify_config_blob(
+    *,
+    registry: str,
+    repository: str,
+    config_descriptor: dict,
+    authorization: dict[str, str],
+) -> dict:
+    descriptor_media, digest, size = _validate_descriptor(
+        config_descriptor,
+        "image config",
+        allowed_media_types=CONFIG_TYPES,
+        max_size=MAX_METADATA_RESPONSE_BYTES,
+    )
+    request_url = f"https://{registry}/v2/{repository}/blobs/{digest}"
+    body, response_media, response_digest, response_status = _fetch_bytes(
+        request_url,
+        authorization,
+        expected_media_types=CONFIG_TYPES | {"application/octet-stream"},
+    )
+    if response_media not in {descriptor_media, "application/octet-stream"}:
+        raise ManifestVerificationError("image config response media type differs from its descriptor")
+    if len(body) != size:
+        raise ManifestVerificationError("image config byte count differs from its descriptor size")
+    calculated_digest = "sha256:" + hashlib.sha256(body).hexdigest()
+    if calculated_digest != digest:
+        raise ManifestVerificationError("image config SHA-256 differs from its manifest descriptor")
+    if response_digest is not None:
+        if not DIGEST_RE.fullmatch(response_digest) or response_digest != calculated_digest:
+            raise ManifestVerificationError("image config registry digest header does not match response bytes")
+    config = _parse_json_object(body, "image config")
+    if config.get("os") != "linux":
+        raise ManifestVerificationError("image config platform OS must be exactly linux")
+    if config.get("architecture") != "amd64":
+        raise ManifestVerificationError("image config platform architecture must be exactly amd64")
+    if "variant" in config and config["variant"] not in (None, ""):
+        raise ManifestVerificationError("image config platform variant conflicts with unqualified amd64")
+    return {
+        "request": request_url,
+        "status": response_status,
+        "media_type": response_media,
+        "descriptor_media_type": descriptor_media,
+        "digest": digest,
+        "size": size,
+    }
 
 
 def _resolve_one(reference: dict) -> dict:
@@ -200,23 +307,79 @@ def _resolve_one(reference: dict) -> dict:
     repository = reference["repository"]
     tag = reference["tag"]
     registry_root = f"https://{registry}/v2/{repository}/manifests/"
+    tag_request = registry_root + tag
     auth = {"Authorization": "Bearer " + token, "Accept": ACCEPT}
     index, index_media, index_header, index_raw = _fetch_json(
-        registry_root + tag,
+        tag_request,
         auth,
         expected_media_types=INDEX_TYPES | MANIFEST_TYPES,
     )
-    if index_media not in INDEX_TYPES or index.get("mediaType") not in INDEX_TYPES:
-        raise ManifestVerificationError("tag response is not an OCI index or Docker manifest list")
     if index_media != index.get("mediaType"):
-        raise ManifestVerificationError("index response media type disagrees with its JSON mediaType")
-    index_digest = _digest_header({"Docker-Content-Digest": index_header}, index_raw)
-    if index.get("schemaVersion") != 2 or not isinstance(index.get("manifests"), list):
+        raise ManifestVerificationError("tag response media type disagrees with its JSON mediaType")
+    if type(index.get("schemaVersion")) is not int or index["schemaVersion"] != 2:
+        raise ManifestVerificationError("tag response is not schemaVersion 2")
+    tag_digest = _digest_header({"Docker-Content-Digest": index_header}, index_raw)
+    common = {
+        "name": reference["name"],
+        "registry": registry,
+        "repository": repository,
+        "tag": tag,
+        "reference": reference["configured_reference"],
+        "canonical_reference": reference["canonical_reference"],
+        "tag_response": {
+            "request": tag_request,
+            "status": "HTTP 200",
+            "media_type": index_media,
+            "digest": tag_digest,
+        },
+        "platform": "linux/amd64",
+        "status": "VERIFIED",
+    }
+    if index_media in MANIFEST_TYPES:
+        if "manifests" in index:
+            raise ManifestVerificationError("single image manifest must not contain an index manifests field")
+        layers = index.get("layers")
+        if not isinstance(layers, list):
+            raise ManifestVerificationError("image manifest is missing its layers array")
+        for layer in layers:
+            _validate_descriptor(
+                layer,
+                "image layer",
+                allowed_media_types=None,
+                min_size=0,
+                max_size=None,
+            )
+        config_blob = _verify_config_blob(
+            registry=registry,
+            repository=repository,
+            config_descriptor=index.get("config"),
+            authorization=auth,
+        )
+        return {
+            **common,
+            "resolution_kind": "manifest",
+            "platform_manifest": {
+                "request": tag_request,
+                "status": "HTTP 200",
+                "media_type": index_media,
+                "digest": tag_digest,
+            },
+            "platform_evidence_source": "image-config",
+            "config_blob": config_blob,
+        }
+    if index_media not in INDEX_TYPES or index.get("mediaType") not in INDEX_TYPES:
+        raise ManifestVerificationError("tag response has an unsupported index media type")
+    index_digest = tag_digest
+    if not isinstance(index.get("manifests"), list):
         raise ManifestVerificationError("index is missing schemaVersion 2 or its manifest descriptors")
 
     platform_descriptors = []
     for item in index["manifests"]:
-        if not isinstance(item, dict) or item.get("mediaType") not in MANIFEST_TYPES:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("mediaType"), str)
+            or item.get("mediaType") not in MANIFEST_TYPES
+        ):
             raise ManifestVerificationError("index contains a malformed or unsupported manifest descriptor")
         if not isinstance(item.get("digest"), str) or not DIGEST_RE.fullmatch(item["digest"]):
             raise ManifestVerificationError("index contains a descriptor with an invalid digest")
@@ -249,10 +412,30 @@ def _resolve_one(reference: dict) -> dict:
     resolved_child = _digest_header({"Docker-Content-Digest": child_header}, child_raw, child_digest)
     if child_response_media != child_media or child.get("mediaType") != child_media:
         raise ManifestVerificationError("child manifest media type disagrees with its index descriptor")
-    if child.get("schemaVersion") != 2 or "manifests" in child:
+    if (
+        type(child.get("schemaVersion")) is not int
+        or child["schemaVersion"] != 2
+        or "manifests" in child
+    ):
         raise ManifestVerificationError("linux/amd64 child is not a schemaVersion 2 image manifest")
 
     return {
+        **common,
+        "resolution_kind": "index",
+        "tag_response": {
+            "request": tag_request,
+            "status": "HTTP 200",
+            "media_type": index_media,
+            "digest": index_digest,
+        },
+        "platform_manifest": {
+            "request": registry_root + child_digest,
+            "status": "HTTP 200",
+            "media_type": child_response_media,
+            "digest": resolved_child,
+        },
+        "platform_evidence_source": "index-descriptor",
+        "config_blob": None,
         "name": reference["name"],
         "registry": registry,
         "repository": repository,
@@ -282,7 +465,7 @@ def _render_report(results: list[dict], timestamp: str) -> str:
         "",
         f"Retrieved at: `{timestamp}`",
         "",
-        "Read-only registry manifest requests only. No image config blobs or layers were requested.",
+        "Read-only registry metadata requests only. No image layer blobs were requested; direct image manifests require a bounded config-blob request to verify the declared platform.",
         "",
     ]
     for result in results:
@@ -293,22 +476,36 @@ def _render_report(results: list[dict], timestamp: str) -> str:
         lines.append(
             f"- Registry/repository/tag: `{result['registry']}` / `{result['repository']}` / `{result['tag']}`"
         )
-        lines.append(
-            f"- Tag manifest request: `GET {result['tag_manifest_request']}` ({result.get('tag_response_status', 'not verified')})"
-        )
+        q = chr(96)
+        lines.append(f"- Resolution kind: {q}{result.get('resolution_kind', 'unverified')}{q}")
+        tag_response = result.get("tag_response")
+        if tag_response:
+            lines.append(
+                f"- Tag manifest request: GET {tag_response['request']} ({tag_response['status']}, {tag_response['media_type']})"
+            )
+            lines.append(f"- Tag-response manifest digest: {tag_response['digest']}")
         if result.get("index_digest"):
             lines.append(f"- OCI index digest: `{result['index_digest']}`")
             lines.append(f"- Index media type: `{result['index_media_type']}`")
             lines.append(f"- Platform descriptors in index: `{', '.join(result['platform_descriptors'])}`")
             lines.append(f"- Index digest evidence: {result['index_digest_evidence']}.")
-        if result.get("platform"):
-            lines.append(f"- Platform descriptor: `{result['platform']}` ({result['platform_descriptor_media_type']})")
+        platform_manifest = result.get("platform_manifest")
+        if platform_manifest:
+            lines.append(f"- Platform evidence source: {result['platform_evidence_source']}")
             lines.append(
-                f"- Child manifest request: `GET {result['platform_child_request']}` ({result['platform_child_response_status']})"
+                f"- Platform manifest request: GET {platform_manifest['request']} ({platform_manifest['status']}, {platform_manifest['media_type']})"
             )
-            lines.append(f"- Platform child manifest digest: `{result['platform_child_digest']}`")
+            lines.append(f"- Platform manifest digest: {platform_manifest['digest']}")
+        if result.get("config_blob"):
+            config_blob = result["config_blob"]
+            lines.append(
+                f"- Config blob request: GET {config_blob['request']} ({config_blob['status']}, {config_blob['media_type']})"
+            )
+            lines.append(
+                f"- Config descriptor media type/digest/size: {config_blob['descriptor_media_type']} / {config_blob['digest']} / {config_blob['size']} bytes"
+            )
+        if result.get("platform_child_digest"):
             lines.append(f"- Child manifest digest evidence: {result['platform_child_digest_evidence']}.")
-            lines.append(f"- Child manifest media type: `{result['platform_child_media_type']}`")
         if result.get("error"):
             lines.append(f"- Verification error: `{result['error']}`")
         lines.append("")
@@ -323,16 +520,20 @@ def _verified_document(results: list[dict], run_id: str, run_attempt: str) -> di
         raise ManifestVerificationError("cannot create build evidence unless both expected base images verified")
     images = {}
     for result in results:
+        platform_manifest = result["platform_manifest"]
         images[result["name"]] = {
             "registry": result["registry"],
             "repository": result["repository"],
             "tag": result["tag"],
             "configured_reference": result["reference"],
             "canonical_reference": result["canonical_reference"],
+            "resolution_kind": result["resolution_kind"],
+            "tag_response": result["tag_response"],
+            "platform_manifest": platform_manifest,
             "platform": result["platform"],
-            "index_digest": result["index_digest"],
-            "platform_child_digest": result["platform_child_digest"],
-            "build_reference": f"{result['reference']}@{result['platform_child_digest']}",
+            "platform_evidence_source": result["platform_evidence_source"],
+            "config_blob": result["config_blob"],
+            "build_reference": f"{result['reference']}@{platform_manifest['digest']}",
             "status": "VERIFIED",
         }
     return {
