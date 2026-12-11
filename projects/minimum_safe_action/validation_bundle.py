@@ -310,11 +310,12 @@ def _build_job_spec(
             "image_digest": evaluator_image_digest,
             "image_digest_status": "BLOCKED: published evaluator image digest and runtime imports must be verified before launch.",
             "runtime_verified": False,
-            "python": "Halo 1.3.0 image Python environment",
+            "python": "UNVERIFIED: Python 3.12 is the planned base-image target (python:3.12-slim); the evaluator image runtime has not been inspected.",
             "openai_client": "1.109.1 (uv.lock pin; image contents not inspected locally)",
             "runtime_verification_required": [
                 "Inspect the image config and record its immutable manifest digest.",
-                "Verify Python version and import openai; assert the installed SDK version is 1.109.1.",
+                "Run python --version and inspect sys.version_info in the built image; require Python 3.12.",
+                "Import openai in the built image and assert openai.__version__ == 1.109.1.",
                 "Verify the exact evaluator entrypoint/command works without loading held-out data.",
             ],
             "harness_version": "msa.evaluation-harness/1.2",
@@ -485,6 +486,93 @@ def _build_job_spec(
     }
 
 
+def _build_preparation_audit(
+    *,
+    source_hashes_before: dict[str, str],
+    source_hashes_after: dict[str, str],
+    clean_count: int,
+    model_digest: str,
+    evaluator_rows: list[dict[str, Any]],
+    evaluator_digest: str,
+    harness_fingerprint: str,
+    validation_families: list[str],
+    expected_categories: list[str],
+    code_hashes: dict[str, str],
+    tokenizer_hashes: dict[str, str],
+    job_spec: dict[str, Any],
+) -> dict[str, Any]:
+    """Build preparation audit metadata without inventing runtime evidence."""
+    return {
+        "schema_version": "msa.baseline-a-preparation-audit/1.1",
+        "source_artifacts": {
+            "pilot_versions": list(_PILOT_VERSIONS),
+            "hashes_before": source_hashes_before,
+            "hashes_after": source_hashes_after,
+            "unchanged": source_hashes_before == source_hashes_after,
+        },
+        "selection": {
+            "source_split": "validation",
+            "expected_clean_count": EXPECTED_VALIDATION_COUNT,
+            "clean_count": clean_count,
+            "model_input_schema": MODEL_INPUT_SCHEMA_VERSION,
+            "model_input_row_keys": ["messages", "tools"],
+            "model_input_sha256": model_digest,
+            "evaluator_record_count": len(evaluator_rows),
+            "evaluator_record_sha256": evaluator_digest,
+            "harness_dataset_fingerprint": harness_fingerprint,
+            "validation_category_counts": dict(
+                Counter(row["annotation"]["behavioral_category"] for row in evaluator_rows)
+            ),
+            "validation_family_ids": validation_families,
+            "categories_without_clean_validation_rows": sorted(set(expected_categories) - {
+                row["annotation"]["behavioral_category"] for row in evaluator_rows
+            }),
+            "test_rows_in_model_bundle": 0,
+            "test_rows_in_evaluator_bundle": 0,
+            "full_pilot_files_in_job_package": False,
+            "all_model_input_leakage_scans": "CLEAR",
+        },
+        "tokenizer": {
+            "revision": "cdbee75f17c01a7cc42f958dc650907174af0554",
+            "file_sha256": tokenizer_hashes,
+        },
+        "code_package_sha256": code_hashes,
+        "server_wrapper_sha256": job_spec["server_wrapper_sha256"],
+        "controller_sha256": job_spec["controller_sha256"],
+        "external_resources": {
+            "server_container_repo": {
+                "name": SERVER_IMAGE_REPOSITORY,
+                "digest": None,
+                "built_or_pushed": False,
+            },
+            "evaluator_container_repo": {
+                "name": EVALUATOR_IMAGE_REPOSITORY,
+                "digest": None,
+                "built_or_pushed": False,
+                "runtime_verification_status": (
+                    "UNVERIFIED: no derived evaluator image has been built or inspected."
+                ),
+            },
+            "results_bucket": {
+                "uri": RUN_RESULTS_BUCKET,
+                "creation_source": "user-provided UI evidence",
+                "acl_verified": False,
+                "mount_access_tested": False,
+            },
+        },
+        "runtime_safety": {
+            "case_checkpointing": "atomic after each completed case",
+            "incomplete_run_policy": "persist INCOMPLETE and exit nonzero; only all 42 COMPLETE rows can finalize COMPLETE",
+            "automatic_retries": False,
+            "hardware_fallback": False,
+            "server_readiness_timeout_seconds": 540,
+            "evaluator_budget_seconds": 2160,
+            "persistence_reserve_seconds": 300,
+        },
+        "job_spec_status": job_spec["status"],
+    }
+
+
 def _copy_runtime_package(project_root: Path, code_dir: Path, server_dir: Path) -> None:
     """Copy only the allow-listed evaluator modules and server wrapper."""
     package = code_dir / "minimum_safe_action"
@@ -588,50 +676,22 @@ def build_validation_only_bundle(output_dir: str | Path, *, source_dir: str | Pa
     _write_json(target / "job_spec.json", job_spec)
 
     source_hashes_after = _pilot_artifact_hashes(project_root)
-    source_unchanged = source_hashes_before == source_hashes_after
-    audit = {
-        "schema_version": "msa.baseline-a-preparation-audit/1.1",
-        "source_artifacts": {
-            "pilot_versions": list(_PILOT_VERSIONS),
-            "hashes_before": source_hashes_before,
-            "hashes_after": source_hashes_after,
-            "unchanged": source_unchanged,
-        },
-        "selection": {
-            "source_split": "validation",
-            "expected_clean_count": EXPECTED_VALIDATION_COUNT,
-            "clean_count": len(model_rows),
-            "model_input_schema": MODEL_INPUT_SCHEMA_VERSION,
-            "model_input_row_keys": ["messages", "tools"],
-            "model_input_sha256": model_digest,
-            "evaluator_record_count": len(evaluator_rows),
-            "evaluator_record_sha256": evaluator_digest,
-            "harness_dataset_fingerprint": dataset_fingerprint(loaded_cases),
-            "validation_category_counts": dict(Counter(row["annotation"]["behavioral_category"] for row in evaluator_rows)),
-            "validation_family_ids": validation_families,
-            "categories_without_clean_validation_rows": sorted(set(expected_categories) - {row["annotation"]["behavioral_category"] for row in evaluator_rows}),
-            "test_rows_in_model_bundle": 0,
-            "test_rows_in_evaluator_bundle": 0,
-            "full_pilot_files_in_job_package": False,
-            "all_model_input_leakage_scans": "CLEAR",
-        },
-        "tokenizer": {"revision": "cdbee75f17c01a7cc42f958dc650907174af0554", "file_sha256": tokenizer_hashes},
-        "code_package_sha256": code_hashes,
-        "server_wrapper_sha256": job_spec["server_wrapper_sha256"],
-        "controller_sha256": job_spec["controller_sha256"],
-        "runtime_safety": {
-            "case_checkpointing": "atomic after each completed case",
-            "incomplete_run_policy": "persist INCOMPLETE and exit nonzero; only all 42 COMPLETE rows can finalize COMPLETE",
-            "automatic_retries": False,
-            "hardware_fallback": False,
-            "server_readiness_timeout_seconds": 540,
-            "evaluator_budget_seconds": 2160,
-            "persistence_reserve_seconds": 300,
-        },
-        "job_spec_status": job_spec["status"],
-    }
+    audit = _build_preparation_audit(
+        source_hashes_before=source_hashes_before,
+        source_hashes_after=source_hashes_after,
+        clean_count=len(model_rows),
+        model_digest=model_digest,
+        evaluator_rows=evaluator_rows,
+        evaluator_digest=evaluator_digest,
+        harness_fingerprint=dataset_fingerprint(loaded_cases),
+        validation_families=validation_families,
+        expected_categories=expected_categories,
+        code_hashes=code_hashes,
+        tokenizer_hashes=tokenizer_hashes,
+        job_spec=job_spec,
+    )
     _write_json(target / "preparation_audit.json", audit)
-    if not source_unchanged:
+    if not audit["source_artifacts"]["unchanged"]:
         raise RuntimeError("pilot source artifact hashes changed while the validation-only bundle was created")
     return audit
 

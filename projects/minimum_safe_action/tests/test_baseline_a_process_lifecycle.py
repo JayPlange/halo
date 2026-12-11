@@ -8,8 +8,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from projects.minimum_safe_action import baseline_a_server
-from projects.minimum_safe_action.validation_bundle import _build_job_spec, _evaluator_shell_command
+from projects.minimum_safe_action import baseline_a_controller, baseline_a_server
+from projects.minimum_safe_action.validation_bundle import (
+    _build_job_spec,
+    _build_preparation_audit,
+    _evaluator_shell_command,
+)
 
 
 class FakeChild:
@@ -183,6 +187,80 @@ class EvaluatorCommandTests(unittest.TestCase):
         image_index = command.index(spec["evaluator"]["image"])
         self.assertEqual(command[image_index + 1:], ["--", "bash", "-lc", expected])
         self.assertEqual(spec["status"], "BLOCKED_DERIVED_IMAGE_AND_PRIVATE_RESULTS_BUCKET_REQUIRED")
+
+
+class EvaluatorRuntimeMetadataTests(unittest.TestCase):
+    @staticmethod
+    def _job_spec():
+        return _build_job_spec(
+            model_input_sha256="a" * 64, evaluator_sha256="b" * 64,
+            code_hashes={"minimum_safe_action/baseline_a_job.py": "c" * 64},
+            harness_fingerprint="d" * 64, tokenizer_hashes={},
+            server_hash="e" * 64, controller_hash="f" * 64,
+        )
+
+    def test_generated_spec_marks_runtime_unverified_and_python_as_a_plan(self):
+        spec = self._job_spec()
+        evaluator = spec["evaluator"]
+
+        self.assertIn("UNVERIFIED", evaluator["python"])
+        self.assertIn("planned base-image target", evaluator["python"])
+        self.assertIn("Python 3.12", evaluator["python"])
+        self.assertIn("python:3.12-slim", evaluator["python"])
+        self.assertFalse(evaluator["runtime_verified"])
+        self.assertTrue(any("sys.version_info" in item for item in evaluator["runtime_verification_required"]))
+        self.assertTrue(any("openai.__version__ == 1.109.1" in item for item in evaluator["runtime_verification_required"]))
+        self.assertEqual(spec["status"], "BLOCKED_DERIVED_IMAGE_AND_PRIVATE_RESULTS_BUCKET_REQUIRED")
+
+    def test_generated_audit_records_no_evaluator_runtime_evidence(self):
+        spec = self._job_spec()
+        audit = _build_preparation_audit(
+            source_hashes_before={"synthetic-source": "a" * 64},
+            source_hashes_after={"synthetic-source": "a" * 64},
+            clean_count=0,
+            model_digest="b" * 64,
+            evaluator_rows=[],
+            evaluator_digest="c" * 64,
+            harness_fingerprint="d" * 64,
+            validation_families=[],
+            expected_categories=[],
+            code_hashes={},
+            tokenizer_hashes={},
+            job_spec=spec,
+        )
+        evaluator_resource = audit["external_resources"]["evaluator_container_repo"]
+        server_resource = audit["external_resources"]["server_container_repo"]
+        bucket_resource = audit["external_resources"]["results_bucket"]
+
+        self.assertEqual(evaluator_resource["name"], "cr.hf.co/edplange/halo-msa-baseline-evaluator")
+        self.assertIsNone(evaluator_resource["digest"])
+        self.assertFalse(evaluator_resource["built_or_pushed"])
+        self.assertEqual(
+            evaluator_resource["runtime_verification_status"],
+            "UNVERIFIED: no derived evaluator image has been built or inspected.",
+        )
+        self.assertEqual(server_resource["name"], "cr.hf.co/edplange/halo-msa-baseline-server")
+        self.assertIsNone(server_resource["digest"])
+        self.assertFalse(server_resource["built_or_pushed"])
+        self.assertEqual(bucket_resource["uri"], "hf://buckets/EdPlange/halo-msa-baseline-results")
+        self.assertEqual(bucket_resource["creation_source"], "user-provided UI evidence")
+        self.assertFalse(bucket_resource["acl_verified"])
+        self.assertFalse(bucket_resource["mount_access_tested"])
+        self.assertEqual(
+            audit["job_spec_status"], "BLOCKED_DERIVED_IMAGE_AND_PRIVATE_RESULTS_BUCKET_REQUIRED"
+        )
+
+    def test_generated_unverified_spec_cannot_pass_controller_launch_gate(self):
+        spec = self._job_spec()
+
+        self.assertEqual(spec["status"], "BLOCKED_DERIVED_IMAGE_AND_PRIVATE_RESULTS_BUCKET_REQUIRED")
+        self.assertIsNone(spec["serving"]["image_digest"])
+        self.assertFalse(spec["serving"]["entrypoint_verified"])
+        self.assertIsNone(spec["evaluator"]["image_digest"])
+        self.assertFalse(spec["evaluator"]["runtime_verified"])
+        self.assertEqual(spec["private_io"]["storage_status"], "BLOCKED")
+        with self.assertRaisesRegex(baseline_a_controller.JobControlError, "prepared status is not launchable"):
+            baseline_a_controller.validate_prepared_launch_spec(spec)
 
 
 if __name__ == "__main__":
