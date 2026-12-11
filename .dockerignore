@@ -76,3 +76,5 @@ wandb/
 keys/
 .claude/
 .agents/
+
+/projects/minimum_safe_action/generated/baseline_a_preparation/
