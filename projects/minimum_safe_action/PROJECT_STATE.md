@@ -447,3 +447,18 @@ This checkpoint supersedes the preceding generator-metadata next action. Baselin
 - **Operations:** no production bundle generation, provider or registry access, image build/pull/publication, bucket operation, workflow execution, HF job, inference, training, or spending occurred. No protected evaluator records were opened.
 
 **Next milestone:** resolve the derived-image digest/runtime and private results-bucket access prerequisites through separately authorized operations. Keep the launch blocked until image, runtime, and storage evidence is verified and launch/spend approval is explicit.
+
+# Current status update (2026-12-11, local Group A and Group B commits)
+
+This checkpoint records the local source-control state after the two reviewed commits. It does not supersede the technical validation or launch blockers above.
+
+- **Current repository state:** branch `msa/baseline-a-image-build-integration`, HEAD `4fcac16380bcce4a41c4c0b8dec7c96dcd8bcfef`.
+- **Group A:** commit `92a225d2396b7f7c8ccd6a01fd12509ac088c4e5`, `Protect Baseline A private preparation artifacts`; parent `13b1aafddb55b1ddfd4f960e77bc0b6bc43ea110`. It contains only `.gitignore` and `.dockerignore`.
+- **Group B:** commit `4fcac16380bcce4a41c4c0b8dec7c96dcd8bcfef`, `Add reproducible Baseline A launch controller`; parent is Group A. It contains the controller, validation-bundle generator correction, two focused test modules, and this project-state document.
+- Both commits are local. No push or fetch has occurred. The branch has no configured upstream. Local metadata shows it is three commits ahead of the cached public tracking ref `refs/remotes/public/msa/baseline-a-image-build-integration` at `8eb434c347c6fbd18ba18099424605e50a012956`; this is cached state only, and live remote status is unverified.
+- **Integrity checkpoint:** the worktree was verified clean after Group B was committed. The generated Baseline A preparation directory remains Git-ignored; no generated preparation artifacts were included in either commit.
+- **Validation carried into these commits:** the controller/generator consistency and prepared-artifact integrity checks passed; prepared artifact hashes were verified. The focused Python 3.12.10 process-lifecycle and controller tests passed **26 tests**. These are local validation results and do not establish image or provider readiness.
+- **Current experiment status remains BLOCKED:** serving and evaluator images remain unbuilt and unpublished; immutable derived-image digests and actual serving/evaluator runtime verification are missing. Results-bucket ACL and read/write access are unverified. Hugging Face account eligibility, balance, hardware availability, private image access, and spending authorization are unverified. No Baseline A inference, SFT/LoRA training, or comparative evaluation has occurred. The 42-case bundle contains no adversarial examples.
+- No external operation occurred for these local commits: no push, provider/account or bucket operation, image build/publication, job submission, training, evaluation, or spending.
+
+**Next milestone:** resolve image digest/runtime and private results-bucket access prerequisites with separately authorized operations. Keep launch status BLOCKED until required evidence and explicit launch/spend authorization are in place.
