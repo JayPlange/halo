@@ -3,6 +3,7 @@ FROM ${MSA_BASE_IMAGE}
 WORKDIR /opt/msa
 COPY msa_exec.py /usr/local/bin/msa_exec.py
 COPY baseline_a_server.py /opt/msa/baseline_a_server.py
+COPY bucket_io.py /opt/msa/bucket_io.py
 ENV PYTHONPATH=/opt/msa
 ENTRYPOINT ["python3", "/usr/local/bin/msa_exec.py"]
 CMD ["python3", "/opt/msa/baseline_a_server.py"]

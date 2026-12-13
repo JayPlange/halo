@@ -924,6 +924,26 @@ class ImageBuildPipelineTests(unittest.TestCase):
                 msa_exec.main(command)
                 execvp.assert_called_once_with(command[0], command)
 
+    def test_serving_image_includes_bucket_io_dependency(self):
+        containerfile = (BUILD / "serving" / "Containerfile").read_text(encoding="utf-8")
+        dockerignore = (BUILD / "serving" / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        self.assertIn("COPY bucket_io.py /opt/msa/bucket_io.py", containerfile)
+        self.assertIn("!bucket_io.py", dockerignore)
+        with tempfile.TemporaryDirectory() as temporary:
+            contexts = prepare_contexts.build_contexts(
+                REPO,
+                Path(temporary) / "contexts",
+                verification_report=_synthetic_verification_report(),
+                expected_run_id=WORKFLOW_RUN_ID,
+                expected_run_attempt=WORKFLOW_RUN_ATTEMPT,
+            )
+            serving = contexts["serving"]
+            self.assertTrue((serving / "bucket_io.py").is_file())
+            serving_manifest = json.loads(
+                (serving / "context-manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertIn("bucket_io.py", serving_manifest["files_sha256"])
+
     def test_containerfiles_match_existing_job_commands(self):
         serving = (BUILD / "serving" / "Containerfile").read_text(encoding="utf-8")
         evaluator = (BUILD / "evaluator" / "Containerfile").read_text(encoding="utf-8")
