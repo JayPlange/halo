@@ -487,11 +487,13 @@ def write_workflow_evidence(
         raise ImageEvidenceError("workflow metadata or published image references are missing")
     if env["GITHUB_REPOSITORY"] != EXPECTED_REPOSITORY or env["GITHUB_REF_NAME"] != EXPECTED_BRANCH:
         raise ImageEvidenceError("workflow source is not the reviewed MSA repository branch")
-    if env["GITHUB_EVENT_NAME"] != "workflow_dispatch" or not _HEX64.fullmatch(env["GITHUB_SHA"]):
+    if env["GITHUB_EVENT_NAME"] != "workflow_dispatch" or not _COMMIT.fullmatch(env["GITHUB_SHA"]):
         raise ImageEvidenceError("workflow event or source commit is invalid")
+    # GitHub Actions checks out the triggering SHA directly, which leaves HEAD
+    # detached. Validate branch identity from trusted workflow metadata above,
+    # and bind the worktree itself to the exact triggering commit here.
     checked_out_sha = _command(["git", "rev-parse", "HEAD"], run=run).stdout.strip()
-    checked_out_branch = _command(["git", "branch", "--show-current"], run=run).stdout.strip()
-    if checked_out_sha != env["GITHUB_SHA"] or checked_out_branch != EXPECTED_BRANCH:
+    if checked_out_sha != env["GITHUB_SHA"]:
         raise ImageEvidenceError("workflow checkout differs from the triggering source commit")
     bucket_uri = output_bucket_uri if output_bucket_uri is not None else env.get("MSA_OUTPUT_BUCKET_URI", "")
     bucket_match = re.fullmatch(r"hf://buckets/([A-Za-z0-9][A-Za-z0-9_-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95})", bucket_uri)

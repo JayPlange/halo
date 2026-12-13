@@ -7,8 +7,10 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from projects.minimum_safe_action.image_build.image_evidence import (
+    EXPECTED_ENTRYPOINT,
     EXPECTED_BRANCH,
     EXPECTED_REPOSITORY,
     EXPECTED_WORKFLOW,
@@ -22,6 +24,7 @@ from projects.minimum_safe_action.image_build.image_evidence import (
     apply_image_evidence_to_spec,
     retrieve_verified_image_evidence,
     _issue_verified_evidence,
+    write_workflow_evidence,
 )
 from projects.minimum_safe_action.image_build.publish_image_evidence import (
     LINK_SCHEMA, publish_private_evidence,
@@ -134,6 +137,91 @@ def _spec() -> dict:
 
 
 class ImageEvidenceContractTests(unittest.TestCase):
+    def test_workflow_evidence_accepts_detached_head_at_triggering_commit(self):
+        environment = {
+            "GITHUB_REPOSITORY": EXPECTED_REPOSITORY,
+            "GITHUB_REF_NAME": EXPECTED_BRANCH,
+            "GITHUB_SHA": COMMIT,
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_RUN_ID": RUN_ID,
+            "GITHUB_RUN_ATTEMPT": ATTEMPT,
+            "GITHUB_WORKFLOW": EXPECTED_WORKFLOW_NAME,
+            "MSA_SERVER_IMAGE_REPOSITORY": SERVER_REPO,
+            "MSA_EVALUATOR_IMAGE_REPOSITORY": EVALUATOR_REPO,
+            "SERVER_TAG": "msa-serving:build-test",
+            "EVALUATOR_TAG": "msa-evaluator:build-test",
+            "SERVER_DIGEST": SERVER_DIGEST,
+            "EVALUATOR_DIGEST": EVALUATOR_DIGEST,
+            "SERVER_PUBLISH_TAG": f"{SERVER_REPO}:build-{RUN_ID}-{ATTEMPT}",
+            "EVALUATOR_PUBLISH_TAG": f"{EVALUATOR_REPO}:build-{RUN_ID}-{ATTEMPT}",
+            "MSA_OUTPUT_BUCKET_URI": OUTPUT_BUCKET_URI,
+        }
+        base_references = {
+            "serving": "public.ecr.aws/whitecircle/halo@sha256:" + "c" * 64,
+            "evaluator": "python:3.12-slim@sha256:" + "d" * 64,
+        }
+        base_document = {
+            "schema_version": "msa.base-image-verification/1.2",
+            "status": "VERIFIED",
+            "images": {
+                "HALO serving": {
+                    "status": "VERIFIED", "build_reference": base_references["serving"],
+                    "platform_manifest": {"digest": "sha256:" + "c" * 64},
+                },
+                "Python evaluator": {
+                    "status": "VERIFIED", "build_reference": base_references["evaluator"],
+                    "platform_manifest": {"digest": "sha256:" + "d" * 64},
+                },
+            },
+        }
+        calls = []
+
+        def runner(args, **kwargs):
+            calls.append(args)
+            if args == ["git", "rev-parse", "HEAD"]:
+                return SimpleNamespace(returncode=0, stdout=COMMIT)
+            if args[:3] == ["git", "branch", "--show-current"]:
+                return SimpleNamespace(returncode=0, stdout="")
+            if args[0:3] == ["docker", "image", "inspect"]:
+                if args[-1] == environment["SERVER_TAG"]:
+                    value = EXPECTED_ENTRYPOINT if any(".Config.Entrypoint" in arg for arg in args) else ["python3", "/opt/msa/baseline_a_server.py"]
+                else:
+                    value = ["python", "/usr/local/bin/msa_exec.py"] if any(".Config.Entrypoint" in arg for arg in args) else ["python", "/opt/msa/run_baseline_a.py", "--help"]
+                return SimpleNamespace(returncode=0, stdout=json.dumps(value))
+            if args[0:2] == ["docker", "run"]:
+                stdout = "3.12|1.109.1" if "openai" in args[-1] else ""
+                return SimpleNamespace(returncode=0, stdout=stdout)
+            raise AssertionError(f"unexpected command: {args}")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            base_path = root / "base-verification.json"
+            base_path.write_text(json.dumps(base_document), encoding="utf-8")
+            contexts = root / "contexts"
+            for role, base_reference in base_references.items():
+                role_dir = contexts / role
+                role_dir.mkdir(parents=True)
+                (role_dir / "context-manifest.json").write_text(json.dumps({
+                    "base_image": base_reference,
+                    "files_sha256": {"entrypoint.py": "e" * 64},
+                }), encoding="utf-8")
+            with patch(
+                "projects.minimum_safe_action.image_build.image_evidence._verify_registry_digest",
+                return_value={"status": "VERIFIED", "method": "synthetic"},
+            ):
+                result = write_workflow_evidence(
+                    base_verification_path=base_path,
+                    contexts_root=contexts,
+                    output_path=root / "evidence.json",
+                    environment=environment,
+                    run=runner,
+                )
+
+        self.assertEqual(result["source"]["commit"], COMMIT)
+        self.assertEqual(result["source"]["branch"], EXPECTED_BRANCH)
+        self.assertIn(["git", "rev-parse", "HEAD"], calls)
+        self.assertNotIn(["git", "branch", "--show-current"], calls)
+
     def test_valid_workflow_artifact_updates_spec_to_prepared(self):
         updated = apply_image_evidence_to_spec(_spec(), _verified())
         self.assertEqual(updated["status"], "PREPARED_NOT_LAUNCHED")
