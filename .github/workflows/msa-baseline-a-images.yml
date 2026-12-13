@@ -37,9 +37,39 @@ jobs:
     outputs:
       verification_json_b64: ${{ steps.resolve.outputs.verification_json_b64 }}
     steps:
+      - name: Validate configured publication destinations before remote verification
+        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.build_images || inputs.publish_images) }}
+        shell: bash
+        env:
+          MSA_SERVER_IMAGE_REPOSITORY: ${{ vars.MSA_SERVER_IMAGE_REPOSITORY }}
+          MSA_EVALUATOR_IMAGE_REPOSITORY: ${{ vars.MSA_EVALUATOR_IMAGE_REPOSITORY }}
+          MSA_REGISTRY_USERNAME: ${{ vars.MSA_REGISTRY_USERNAME }}
+          MSA_INPUT_BUCKET_URI: ${{ vars.MSA_INPUT_BUCKET_URI }}
+          MSA_OUTPUT_BUCKET_URI: ${{ vars.MSA_OUTPUT_BUCKET_URI }}
+        run: |
+          set -euo pipefail
+          for private_value in "$MSA_SERVER_IMAGE_REPOSITORY" "$MSA_EVALUATOR_IMAGE_REPOSITORY" "$MSA_REGISTRY_USERNAME" "$MSA_INPUT_BUCKET_URI" "$MSA_OUTPUT_BUCKET_URI"; do
+            if [[ -n "$private_value" ]]; then
+              printf '::add-mask::%s\n' "$private_value"
+            fi
+          done
+          [[ "$MSA_SERVER_IMAGE_REPOSITORY" =~ ^cr\.hf\.co/[A-Za-z0-9][A-Za-z0-9_-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$ ]]
+          [[ "$MSA_EVALUATOR_IMAGE_REPOSITORY" =~ ^cr\.hf\.co/[A-Za-z0-9][A-Za-z0-9_-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$ ]]
+          [[ "$MSA_REGISTRY_USERNAME" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$ ]]
+          [[ "$MSA_INPUT_BUCKET_URI" =~ ^hf://buckets/[A-Za-z0-9][A-Za-z0-9_-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$ ]]
+          [[ "$MSA_OUTPUT_BUCKET_URI" =~ ^hf://buckets/[A-Za-z0-9][A-Za-z0-9_-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$ ]]
+          [[ "${MSA_INPUT_BUCKET_URI,,}" != "${MSA_OUTPUT_BUCKET_URI,,}" ]]
+          SERVER_OWNER="${MSA_SERVER_IMAGE_REPOSITORY#cr.hf.co/}"
+          SERVER_OWNER="${SERVER_OWNER%%/*}"
+          EVALUATOR_OWNER="${MSA_EVALUATOR_IMAGE_REPOSITORY#cr.hf.co/}"
+          EVALUATOR_OWNER="${EVALUATOR_OWNER%%/*}"
+          [[ "${SERVER_OWNER,,}" == "${MSA_REGISTRY_USERNAME,,}" ]]
+          [[ "${EVALUATOR_OWNER,,}" == "${MSA_REGISTRY_USERNAME,,}" ]]
+
       - name: Check out verifier source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Enforce verification-only inputs
@@ -100,7 +130,7 @@ jobs:
           retention-days: 7
 
   build:
-    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.verify_base_images && (inputs.build_images || inputs.publish_images) }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/msa/baseline-a-image-build-integration' && !inputs.verify_base_images && (inputs.build_images || inputs.publish_images) }}
     needs: verify-base-manifests
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -109,11 +139,47 @@ jobs:
     env:
       MSA_BASE_VERIFICATION_B64: ${{ needs.verify-base-manifests.outputs.verification_json_b64 }}
       PUBLISH_ENABLED: ${{ vars.MSA_IMAGE_PUBLISH_ENABLED }}
+      MSA_SERVER_IMAGE_REPOSITORY: ${{ vars.MSA_SERVER_IMAGE_REPOSITORY }}
+      MSA_EVALUATOR_IMAGE_REPOSITORY: ${{ vars.MSA_EVALUATOR_IMAGE_REPOSITORY }}
+      MSA_REGISTRY_USERNAME: ${{ vars.MSA_REGISTRY_USERNAME }}
+      MSA_INPUT_BUCKET_URI: ${{ vars.MSA_INPUT_BUCKET_URI }}
+      MSA_OUTPUT_BUCKET_URI: ${{ vars.MSA_OUTPUT_BUCKET_URI }}
     steps:
+      - name: Validate private registry configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          for private_value in "$MSA_SERVER_IMAGE_REPOSITORY" "$MSA_EVALUATOR_IMAGE_REPOSITORY" "$MSA_REGISTRY_USERNAME" "$MSA_INPUT_BUCKET_URI" "$MSA_OUTPUT_BUCKET_URI"; do
+            if [[ -n "$private_value" ]]; then
+              printf '::add-mask::%s\n' "$private_value"
+            fi
+          done
+          [[ "$MSA_SERVER_IMAGE_REPOSITORY" =~ ^cr\.hf\.co/[A-Za-z0-9][A-Za-z0-9_-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$ ]]
+          [[ "$MSA_EVALUATOR_IMAGE_REPOSITORY" =~ ^cr\.hf\.co/[A-Za-z0-9][A-Za-z0-9_-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$ ]]
+          [[ "$MSA_REGISTRY_USERNAME" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$ ]]
+          [[ "$MSA_INPUT_BUCKET_URI" =~ ^hf://buckets/[A-Za-z0-9][A-Za-z0-9_-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$ ]]
+          [[ "$MSA_OUTPUT_BUCKET_URI" =~ ^hf://buckets/[A-Za-z0-9][A-Za-z0-9_-]{0,95}/[A-Za-z0-9._-]{0,95}$ ]]
+          [[ "${MSA_INPUT_BUCKET_URI,,}" != "${MSA_OUTPUT_BUCKET_URI,,}" ]]
+          SERVER_OWNER="${MSA_SERVER_IMAGE_REPOSITORY#cr.hf.co/}"
+          SERVER_OWNER="${SERVER_OWNER%%/*}"
+          EVALUATOR_OWNER="${MSA_EVALUATOR_IMAGE_REPOSITORY#cr.hf.co/}"
+          EVALUATOR_OWNER="${EVALUATOR_OWNER%%/*}"
+          [[ "${SERVER_OWNER,,}" == "${MSA_REGISTRY_USERNAME,,}" ]]
+          [[ "${EVALUATOR_OWNER,,}" == "${MSA_REGISTRY_USERNAME,,}" ]]
+
       - name: Check out source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
+
+      - name: Install locked private-bucket evidence client
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -c 'import os; from pathlib import Path; from projects.minimum_safe_action.image_build.prepare_contexts import render_requirements; Path(os.environ["RUNNER_TEMP"], "msa-hf-bucket-requirements.txt").write_text(render_requirements(Path("uv.lock"), roots=("huggingface-hub",)), encoding="utf-8")'
+          python3 -m pip install --disable-pip-version-check --no-input --require-hashes --only-binary=:all: -r "$RUNNER_TEMP/msa-hf-bucket-requirements.txt"
+          python3 -c 'import huggingface_hub; assert huggingface_hub.__version__ == "1.33.0"'
 
       - name: Check workflow gates
         shell: bash
@@ -158,7 +224,7 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$MSA_VERIFIED_SERVER_BASE_IMAGE"
-          TAG="cr.hf.co/edplange/halo-msa-baseline-server:build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          TAG="msa-baseline-a-serving:build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           docker buildx build --pull --platform linux/amd64 --load \
             --build-arg "MSA_BASE_IMAGE=$MSA_VERIFIED_SERVER_BASE_IMAGE" \
             --file "$RUNNER_TEMP/msa-image-contexts/serving/Containerfile" \
@@ -183,7 +249,7 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$MSA_VERIFIED_EVALUATOR_BASE_IMAGE"
-          TAG="cr.hf.co/edplange/halo-msa-baseline-evaluator:build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          TAG="msa-baseline-a-evaluator:build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           docker buildx build --pull --platform linux/amd64 --load \
             --build-arg "MSA_BASE_IMAGE=$MSA_VERIFIED_EVALUATOR_BASE_IMAGE" \
             --file "$RUNNER_TEMP/msa-image-contexts/evaluator/Containerfile" \
@@ -207,40 +273,54 @@ jobs:
         run: echo "Images built and smoke-tested only; no registry login or publication."
 
       - name: Authenticate to private Hugging Face registry
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_images && inputs.publish_images && vars.MSA_IMAGE_PUBLISH_ENABLED == 'true' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/msa/baseline-a-image-build-integration' && inputs.build_images && inputs.publish_images && vars.MSA_IMAGE_PUBLISH_ENABLED == 'true' }}
         shell: bash
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           set -euo pipefail
           test -n "$HF_TOKEN"
-          printf '%s' "$HF_TOKEN" | docker login cr.hf.co --username EdPlange --password-stdin
+          printf '%s' "$HF_TOKEN" | docker login cr.hf.co --username "$MSA_REGISTRY_USERNAME" --password-stdin
 
       - name: Publish unique tags and capture immutable digests
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_images && inputs.publish_images && vars.MSA_IMAGE_PUBLISH_ENABLED == 'true' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/msa/baseline-a-image-build-integration' && inputs.build_images && inputs.publish_images && vars.MSA_IMAGE_PUBLISH_ENABLED == 'true' }}
         shell: bash
         run: |
           set -euo pipefail
-          SERVER_REPO="cr.hf.co/edplange/halo-msa-baseline-server"
-          EVALUATOR_REPO="cr.hf.co/edplange/halo-msa-baseline-evaluator"
-          docker push "$SERVER_TAG" | tee "$RUNNER_TEMP/server-push.log"
-          docker push "$EVALUATOR_TAG" | tee "$RUNNER_TEMP/evaluator-push.log"
+          SERVER_PUBLISH_TAG="$MSA_SERVER_IMAGE_REPOSITORY:build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          EVALUATOR_PUBLISH_TAG="$MSA_EVALUATOR_IMAGE_REPOSITORY:build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          if ! docker tag "$SERVER_TAG" "$SERVER_PUBLISH_TAG" 2>"$RUNNER_TEMP/server-tag.log"; then
+            echo "Serving image retag failed; private registry output is suppressed." >&2
+            exit 1
+          fi
+          if ! docker tag "$EVALUATOR_TAG" "$EVALUATOR_PUBLISH_TAG" 2>"$RUNNER_TEMP/evaluator-tag.log"; then
+            echo "Evaluator image retag failed; private registry output is suppressed." >&2
+            exit 1
+          fi
+          if ! docker push "$SERVER_PUBLISH_TAG" >"$RUNNER_TEMP/server-push.log" 2>&1; then
+            echo "Serving image publish failed; private registry output is suppressed." >&2
+            exit 1
+          fi
+          if ! docker push "$EVALUATOR_PUBLISH_TAG" >"$RUNNER_TEMP/evaluator-push.log" 2>&1; then
+            echo "Evaluator image publish failed; private registry output is suppressed." >&2
+            exit 1
+          fi
           SERVER_DIGEST="$(grep -Eo 'digest: sha256:[0-9a-f]{64}' "$RUNNER_TEMP/server-push.log" | tail -n1 | awk '{print $2}')"
           EVALUATOR_DIGEST="$(grep -Eo 'digest: sha256:[0-9a-f]{64}' "$RUNNER_TEMP/evaluator-push.log" | tail -n1 | awk '{print $2}')"
           [[ "$SERVER_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
           [[ "$EVALUATOR_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
           {
-            echo "SERVER_IMAGE=$SERVER_REPO@$SERVER_DIGEST"
-            echo "EVALUATOR_IMAGE=$EVALUATOR_REPO@$EVALUATOR_DIGEST"
+            echo "SERVING_DIGEST=$SERVER_DIGEST"
+            echo "EVALUATOR_DIGEST=$EVALUATOR_DIGEST"
           } > "$RUNNER_TEMP/image-digests.txt"
           {
             echo "## MSA Baseline A image digests"
-            echo "- Serving: $SERVER_REPO@$SERVER_DIGEST"
-            echo "- Evaluator: $EVALUATOR_REPO@$EVALUATOR_DIGEST"
+            echo "- Serving digest: $SERVER_DIGEST"
+            echo "- Evaluator digest: $EVALUATOR_DIGEST"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Retain digest record in private workflow artifact
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_images && inputs.publish_images && vars.MSA_IMAGE_PUBLISH_ENABLED == 'true' }}
+      - name: Retain digest-only workflow artifact
+        if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/msa/baseline-a-image-build-integration' && inputs.build_images && inputs.publish_images && vars.MSA_IMAGE_PUBLISH_ENABLED == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: msa-baseline-a-image-digests-${{ github.run_id }}
@@ -248,7 +328,38 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Generate image runtime and registry evidence
+        if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/msa/baseline-a-image-build-integration' && inputs.build_images && inputs.publish_images && vars.MSA_IMAGE_PUBLISH_ENABLED == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m projects.minimum_safe_action.image_build.image_evidence \
+            --base-verification "$RUNNER_TEMP/msa-base-image-verification.json" \
+            --contexts "$RUNNER_TEMP/msa-image-contexts" \
+            --output "$RUNNER_TEMP/image-build-evidence.json"
+
+      - name: Upload private evidence and create sanitized run link
+        if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/msa/baseline-a-image-build-integration' && inputs.build_images && inputs.publish_images && vars.MSA_IMAGE_PUBLISH_ENABLED == 'true' }}
+        shell: bash
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          MSA_OUTPUT_BUCKET_URI: ${{ vars.MSA_OUTPUT_BUCKET_URI }}
+        run: |
+          set -euo pipefail
+          python3 -m projects.minimum_safe_action.image_build.publish_image_evidence \
+            --evidence "$RUNNER_TEMP/image-build-evidence.json" \
+            --link-output "$RUNNER_TEMP/image-evidence-link.json"
+
+      - name: Retain sanitized private-evidence locator
+        if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/msa/baseline-a-image-build-integration' && inputs.build_images && inputs.publish_images && vars.MSA_IMAGE_PUBLISH_ENABLED == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: msa-baseline-a-image-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/image-evidence-link.json
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Log out from registry
-        if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.build_images && inputs.publish_images && vars.MSA_IMAGE_PUBLISH_ENABLED == 'true' }}
+        if: ${{ always() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/msa/baseline-a-image-build-integration' && inputs.build_images && inputs.publish_images && vars.MSA_IMAGE_PUBLISH_ENABLED == 'true' }}
         shell: bash
         run: docker logout cr.hf.co || true

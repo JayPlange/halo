@@ -40,9 +40,13 @@ class ModelInputLeakageError(ValidationError):
     """Raised when suspected internal evaluation content is present or unreviewed."""
 
 
-def _protected_registry_values() -> tuple[str, ...]:
+def _protected_registry_values(registry_path: str | Path | None = None) -> tuple[str, ...]:
     """Load registry identifiers and contrast labels that must not enter model inputs."""
-    path = Path(__file__).with_name("registry.json")
+    # Production callers may pass the private registry explicitly when this
+    # package is running from a separate integration checkout. A missing or
+    # invalid explicit path remains a hard failure; there is no fallback.
+    path = Path(registry_path) if registry_path is not None else Path(__file__).with_name("registry.json")
+    path = path.resolve()
     try:
         registry = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
@@ -59,20 +63,27 @@ def _protected_registry_values() -> tuple[str, ...]:
     return tuple(sorted(values, key=len, reverse=True))
 
 
-@lru_cache(maxsize=1)
-def _protected_registry_pattern() -> re.Pattern[str]:
-    values = _protected_registry_values()
+@lru_cache(maxsize=8)
+def _protected_registry_pattern(registry_path: Path | None = None) -> re.Pattern[str]:
+    values = _protected_registry_values(registry_path)
     alternatives = "|".join(re.escape(value) for value in values)
     return re.compile(rf"(?<![\w-])(?:{alternatives})(?![\w-])", re.IGNORECASE)
 
 
-def scan_model_inputs(record: Any) -> LeakageAssessment:
+def scan_model_inputs(
+    record: Any,
+    *,
+    protected_registry_path: str | Path | None = None,
+) -> LeakageAssessment:
     """Scan every value entering prompt/tools; text screening cannot prove semantic safety."""
     validate_conversation(record)
     findings: list[str] = []
     blocked = False
     review = False
-    protected_pattern = _protected_registry_pattern()
+    resolved_registry_path = (
+        Path(protected_registry_path).resolve() if protected_registry_path is not None else None
+    )
+    protected_pattern = _protected_registry_pattern(resolved_registry_path)
 
     def visit(value: Any, path: str) -> None:
         nonlocal blocked, review
@@ -116,9 +127,14 @@ def scan_model_inputs(record: Any) -> LeakageAssessment:
     return LeakageAssessment(status, tuple(findings))
 
 
-def require_model_input_clearance(record: Any, review_entry: Any = None) -> LeakageAssessment:
+def require_model_input_clearance(
+    record: Any,
+    review_entry: Any = None,
+    *,
+    protected_registry_path: str | Path | None = None,
+) -> LeakageAssessment:
     """Reject flagged inputs unless an approved, content-hash-bound ledger entry is supplied."""
-    assessment = scan_model_inputs(record)
+    assessment = scan_model_inputs(record, protected_registry_path=protected_registry_path)
     if assessment.status == "BLOCKED":
         raise ModelInputLeakageError("model input blocked: " + "; ".join(assessment.findings))
     if assessment.status == "REVIEW_REQUIRED":

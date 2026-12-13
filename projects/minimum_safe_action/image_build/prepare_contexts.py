@@ -119,7 +119,7 @@ VERIFIED_IMAGES = {
     },
 }
 EVALUATOR_FILES = (
-    "__init__.py", "authorization.py", "evaluation_harness.py",
+    "__init__.py", "authorization.py", "bucket_io.py", "evaluation_harness.py",
     "execution_evidence.py", "halo_export.py", "input_leakage.py", "review_ledger.py",
     "schema.py", "splitting.py", "validation_bundle.py",
 )
@@ -300,12 +300,15 @@ def verified_base_images(
     return resolved
 
 
-def openai_lock_closure(lock_path: Path) -> list[dict]:
+def openai_lock_closure(lock_path: Path, roots: tuple[str, ...] = ("openai",)) -> list[dict]:
     lock = tomllib.loads(lock_path.read_text(encoding="utf-8"))
     packages = {}
     for package in lock.get("package", []):
         packages.setdefault(_name(package["name"]), []).append(package)
-    found, pending = {}, ["openai"]
+    normalized_roots = tuple(dict.fromkeys(_name(root) for root in roots))
+    if not normalized_roots:
+        raise ValueError("at least one locked runtime package is required")
+    found, pending = {}, list(normalized_roots)
     while pending:
         name = pending.pop()
         if name in found:
@@ -316,6 +319,8 @@ def openai_lock_closure(lock_path: Path) -> list[dict]:
         package = candidates[0]
         if name == "openai" and package["version"] != OPENAI_VERSION:
             raise ValueError(f"expected openai=={OPENAI_VERSION}, got {package['version']}")
+        if name == "huggingface-hub" and package["version"] != "1.33.0":
+            raise ValueError(f"expected huggingface-hub==1.33.0, got {package['version']}")
         hashes = [wheel.get("hash") for wheel in package.get("wheels", [])]
         if not hashes or any(not isinstance(h, str) or not h.startswith("sha256:") for h in hashes):
             raise ValueError(f"missing locked wheel hashes for {name}")
@@ -324,11 +329,11 @@ def openai_lock_closure(lock_path: Path) -> list[dict]:
     return [found[name] for name in sorted(found)]
 
 
-def render_requirements(lock_path: Path) -> str:
+def render_requirements(lock_path: Path, roots: tuple[str, ...] = ("openai",)) -> str:
     slash = chr(92)
-    lines = ["# Generated from uv.lock; OpenAI runtime dependency closure only.",
+    lines = [f"# Generated from uv.lock; runtime roots: {', '.join(roots)}.",
              "# Install with pip --require-hashes --only-binary=:all:."]
-    for package in openai_lock_closure(lock_path):
+    for package in openai_lock_closure(lock_path, roots):
         hashes = sorted({wheel["hash"] for wheel in package["wheels"]})
         lines.append(f"{_name(package['name'])}=={package['version']} {slash}")
         for index, digest in enumerate(hashes):
@@ -383,8 +388,9 @@ def build_contexts(
         _copy(definitions / "msa_exec.py", context / "msa_exec.py")
         if name == "serving":
             _copy(source / "baseline_a_server.py", context / "baseline_a_server.py")
+            _copy(source / "bucket_io.py", context / "bucket_io.py")
         else:
-            (context / "requirements.lock").write_text(render_requirements(root / "uv.lock"), encoding="utf-8")
+            (context / "requirements.lock").write_text(render_requirements(root / "uv.lock", roots=("openai", "huggingface-hub")), encoding="utf-8")
             _copy(source / "baseline_a_job.py", context / "run_baseline_a.py")
             for filename in EVALUATOR_FILES:
                 _copy(source / filename, context / "minimum_safe_action" / filename)
