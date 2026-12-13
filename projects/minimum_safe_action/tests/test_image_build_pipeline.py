@@ -31,7 +31,27 @@ SERVER_DIGEST = "sha256:" + "a" * 64
 EVALUATOR_DIGEST = "sha256:" + "b" * 64
 WORKFLOW_RUN_ID = "12345"
 WORKFLOW_RUN_ATTEMPT = "1"
+MSA_SOURCE_BRANCH = "msa/baseline-a-image-build-integration"
+MSA_SOURCE_REF = f"refs/heads/{MSA_SOURCE_BRANCH}"
 _GITHUB_EXPRESSION_PREFIX = "$" + "{{"
+os.environ.update({
+    "MSA_SERVER_IMAGE_REPOSITORY": "cr.hf.co/synthetic-owner/msa-server",
+    "MSA_EVALUATOR_IMAGE_REPOSITORY": "cr.hf.co/synthetic-owner/msa-evaluator",
+    "MSA_REGISTRY_USERNAME": "synthetic-owner",
+    "MSA_INPUT_BUCKET_URI": "hf://buckets/synthetic-owner/synthetic-v4-input",
+    "MSA_OUTPUT_BUCKET_URI": "hf://buckets/synthetic-owner/synthetic-output",
+})
+_SYNTHETIC_BUNDLE_SOURCE = {
+    "candidate_count": 3,
+    "eligible_validation_count": 1,
+    "generation_seed": 7,
+    "ineligible_validation_count": 0,
+    "manifest_digest": "a" * 64,
+    "source_input_sha256": "b" * 64,
+    "source_version_identifier": "synthetic-generator+sha256:" + "c" * 64,
+    "split_counts": {"train": 1, "validation": 1, "test": 1, "UNKNOWN": 0},
+    "validation_candidate_count": 1,
+}
 
 
 def _synthetic_verification_report():
@@ -738,6 +758,19 @@ class ImageBuildPipelineTests(unittest.TestCase):
         self.assertEqual(len({p["name"] for p in closure}), len(closure))
         self.assertTrue(hashlib.sha256(rendered.encode()).hexdigest())
 
+    def test_direct_bucket_evaluator_lock_includes_pinned_hub_api(self):
+        rendered = prepare_contexts.render_requirements(
+            REPO / "uv.lock", roots=("openai", "huggingface-hub")
+        )
+        closure = prepare_contexts.openai_lock_closure(
+            REPO / "uv.lock", roots=("openai", "huggingface-hub")
+        )
+        packages = {p["name"]: p["version"] for p in closure}
+        self.assertEqual(packages["openai"], "1.109.1")
+        self.assertEqual(packages["huggingface-hub"], "1.33.0")
+        self.assertIn("huggingface-hub==1.33.0 " + chr(92), rendered)
+        self.assertIn("--hash=sha256:", rendered)
+
     def test_temporary_contexts_are_allow_listed_and_data_free(self):
         with tempfile.TemporaryDirectory() as temporary:
             contexts = prepare_contexts.build_contexts(
@@ -752,7 +785,7 @@ class ImageBuildPipelineTests(unittest.TestCase):
             evaluator_files = {p.relative_to(evaluator).as_posix() for p in evaluator.rglob("*") if p.is_file()}
             self.assertEqual(
                 serving_files,
-                {"Containerfile", ".dockerignore", "msa_exec.py", "baseline_a_server.py", "context-manifest.json"},
+                {"Containerfile", ".dockerignore", "msa_exec.py", "baseline_a_server.py", "bucket_io.py", "context-manifest.json"},
             )
             expected = {
                 "Containerfile",
@@ -771,6 +804,8 @@ class ImageBuildPipelineTests(unittest.TestCase):
             manifest = json.loads((evaluator / "context-manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["base_image"], f"python:3.12-slim@{EVALUATOR_DIGEST}")
             self.assertEqual(set(manifest["files_sha256"]), evaluator_files - {"context-manifest.json"})
+            serving_manifest = json.loads((serving / "context-manifest.json").read_text(encoding="utf-8"))
+            self.assertIn("bucket_io.py", serving_manifest["files_sha256"])
             imported = subprocess.run(
                 [sys.executable, "-c", "import minimum_safe_action"],
                 cwd=temporary,
@@ -898,6 +933,9 @@ class ImageBuildPipelineTests(unittest.TestCase):
             tokenizer_hashes={},
             server_hash="e" * 64,
             controller_hash="f" * 64,
+            source_metadata=_SYNTHETIC_BUNDLE_SOURCE,
+            validation_categories=["synthetic-category"],
+            categories_without_validation=[],
         )
         self.assertIn('ENTRYPOINT ["python3", "/usr/local/bin/msa_exec.py"]', serving)
         self.assertIn('CMD ["python3", "/opt/msa/baseline_a_server.py"]', serving)
@@ -907,8 +945,8 @@ class ImageBuildPipelineTests(unittest.TestCase):
         self.assertIn('ENTRYPOINT ["python", "/usr/local/bin/msa_exec.py"]', evaluator)
         command = " ".join(spec["hf_cli_commands"]["evaluator"])
         self.assertIn("bash -lc", command)
-        self.assertIn("exec python /msa/code/run_baseline_a.py", command)
-        self.assertEqual(spec["hf_cli_commands"]["server"][-3:], ["--", "python3", "/msa/server/baseline_a_server.py"])
+        self.assertIn("exec python /opt/msa/run_baseline_a.py", command)
+        self.assertEqual(spec["hf_cli_commands"]["server"][-3:], ["--", "python3", "/opt/msa/baseline_a_server.py"])
 
     def test_workflow_is_manual_gated_and_secret_is_auth_only(self):
         workflow = (REPO / ".github/workflows/msa-baseline-a-images.yml").read_text(encoding="utf-8")
@@ -916,8 +954,13 @@ class ImageBuildPipelineTests(unittest.TestCase):
         self.assertEqual(workflow.count("default: false"), 3)
         self.assertIn("MSA_IMAGE_PUBLISH_ENABLED", workflow)
         self.assertIn("msa-baseline-a-publish", workflow)
-        self.assertIn("cr.hf.co/edplange/halo-msa-baseline-server", workflow)
-        self.assertIn("cr.hf.co/edplange/halo-msa-baseline-evaluator", workflow)
+        self.assertIn("vars.MSA_SERVER_IMAGE_REPOSITORY", workflow)
+        self.assertIn("vars.MSA_EVALUATOR_IMAGE_REPOSITORY", workflow)
+        self.assertIn("vars.MSA_REGISTRY_USERNAME", workflow)
+        self.assertIn("vars.MSA_INPUT_BUCKET_URI", workflow)
+        self.assertIn("vars.MSA_OUTPUT_BUCKET_URI", workflow)
+        self.assertGreaterEqual(workflow.count("MSA_INPUT_BUCKET_URI\" =~ ^hf://buckets/"), 2)
+        self.assertGreaterEqual(workflow.count("MSA_OUTPUT_BUCKET_URI\" =~ ^hf://buckets/"), 2)
         self.assertIn("HF_TOKEN", workflow)
         self.assertIn("--password-stdin", workflow)
         self.assertNotIn("build-arg HF_TOKEN", workflow)
@@ -925,6 +968,8 @@ class ImageBuildPipelineTests(unittest.TestCase):
         self.assertIn("  push:\n    branches:\n      - msa/baseline-a-image-build-integration", workflow)
         self.assertIn("linux/amd64", workflow)
         self.assertIn("image-digests.txt", workflow)
+        self.assertIn("image-build-evidence.json", workflow)
+        self.assertIn("msa-baseline-a-image-evidence-${{ github.run_id }}-${{ github.run_attempt }}", workflow)
         self.assertIn("find_spec('vllm')", workflow)
         self.assertIn("openai.__version__", workflow)
         self.assertIn("run_baseline_a.py --help", workflow)
@@ -932,6 +977,37 @@ class ImageBuildPipelineTests(unittest.TestCase):
         self.assertIn(".Config.Cmd", workflow)
         self.assertNotIn("records.jsonl", workflow)
         self.assertNotIn("safetensors", workflow)
+
+    def test_private_destinations_are_masked_and_not_retained_in_public_outputs(self):
+        workflow = (REPO / ".github/workflows/msa-baseline-a-images.yml").read_text(encoding="utf-8")
+        verify_job = _yaml_job_block(workflow, "verify-base-manifests")
+        build_job = _yaml_job_block(workflow, "build")
+        verify_validation = _yaml_step_block(
+            verify_job, "Validate configured publication destinations before remote verification"
+        )
+        build_validation = _yaml_step_block(build_job, "Validate private registry configuration")
+        self.assertIn("::add-mask::%s\\n", verify_validation)
+        self.assertIn("::add-mask::%s\\n", build_validation)
+
+        serving_build = _yaml_step_block(build_job, "Build serving image")
+        evaluator_build = _yaml_step_block(build_job, "Build evaluator image")
+        self.assertIn('TAG="msa-baseline-a-serving:build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"', serving_build)
+        self.assertIn('TAG="msa-baseline-a-evaluator:build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"', evaluator_build)
+        self.assertNotIn("MSA_SERVER_IMAGE_REPOSITORY:build-", serving_build)
+        self.assertNotIn("MSA_EVALUATOR_IMAGE_REPOSITORY:build-", evaluator_build)
+
+        publish = _yaml_step_block(build_job, "Publish unique tags and capture immutable digests")
+        self.assertIn('docker push "$SERVER_PUBLISH_TAG" >"$RUNNER_TEMP/server-push.log" 2>&1', publish)
+        self.assertIn('docker push "$EVALUATOR_PUBLISH_TAG" >"$RUNNER_TEMP/evaluator-push.log" 2>&1', publish)
+        self.assertNotIn("tee", publish)
+        self.assertNotIn("SERVER_REPO@", publish)
+        self.assertNotIn("EVALUATOR_REPO@", publish)
+        self.assertIn('SERVING_DIGEST=$SERVER_DIGEST', publish)
+        self.assertIn('EVALUATOR_DIGEST=$EVALUATOR_DIGEST', publish)
+        self.assertNotIn('SERVER_IMAGE=', publish)
+        self.assertNotIn('EVALUATOR_IMAGE=', publish)
+        self.assertNotIn('$MSA_SERVER_IMAGE_REPOSITORY@', publish)
+        self.assertNotIn('$MSA_EVALUATOR_IMAGE_REPOSITORY@', publish)
 
     def test_push_trigger_matches_only_the_integration_branch(self):
         workflow = (REPO / ".github/workflows/msa-baseline-a-images.yml").read_text(encoding="utf-8")
@@ -1037,7 +1113,7 @@ class ImageBuildPipelineTests(unittest.TestCase):
             _evaluate_github_condition(
                 condition,
                 event_name="workflow_dispatch",
-                ref="refs/heads/msa/baseline-a-image-build-integration",
+                ref=MSA_SOURCE_REF,
                 inputs={"verify_base_images": False, "build_images": True, "publish_images": False},
                 publish_enabled=False,
             )
@@ -1046,11 +1122,80 @@ class ImageBuildPipelineTests(unittest.TestCase):
             _evaluate_github_condition(
                 condition,
                 event_name="push",
-                ref="refs/heads/msa/baseline-a-image-build-integration",
+                ref=MSA_SOURCE_REF,
                 inputs={"build_images": True},
                 publish_enabled=True,
             )
         )
+
+    def test_build_and_publish_are_pinned_to_the_intended_source_ref(self):
+        workflow = (REPO / ".github/workflows/msa-baseline-a-images.yml").read_text(encoding="utf-8")
+        build_condition = _workflow_job_condition(workflow, "build")
+        authorized = {"verify_base_images": False, "build_images": True, "publish_images": True}
+        self.assertTrue(
+            _evaluate_github_condition(
+                build_condition, event_name="workflow_dispatch", ref=MSA_SOURCE_REF,
+                inputs=authorized, publish_enabled=True,
+            )
+        )
+        for event_name, ref in (
+            ("workflow_dispatch", "refs/heads/other-branch"),
+            ("workflow_dispatch", "refs/tags/msa-test"),
+            ("push", MSA_SOURCE_REF),
+        ):
+            with self.subTest(event_name=event_name, ref=ref):
+                self.assertFalse(
+                    _evaluate_github_condition(
+                        build_condition, event_name=event_name, ref=ref,
+                        inputs=authorized, publish_enabled=True,
+                    )
+                )
+        for step_name in (
+            "Authenticate to private Hugging Face registry",
+            "Publish unique tags and capture immutable digests",
+            "Retain digest-only workflow artifact",
+            "Generate image runtime and registry evidence",
+            "Upload private evidence and create sanitized run link",
+            "Retain sanitized private-evidence locator",
+        ):
+            publish_condition = _workflow_step_condition(workflow, "build", step_name)
+            self.assertTrue(
+                _evaluate_github_condition(
+                    publish_condition, event_name="workflow_dispatch", ref=MSA_SOURCE_REF,
+                    inputs=authorized, publish_enabled=True,
+                )
+            )
+            for event_name, ref in (
+                ("workflow_dispatch", "refs/heads/other-branch"),
+                ("push", MSA_SOURCE_REF),
+            ):
+                self.assertFalse(
+                    _evaluate_github_condition(
+                        publish_condition, event_name=event_name, ref=ref,
+                        inputs=authorized, publish_enabled=True,
+                    )
+                )
+
+    def test_checkout_uses_exact_event_commit_and_configuration_fails_closed(self):
+        workflow = (REPO / ".github/workflows/msa-baseline-a-images.yml").read_text(encoding="utf-8")
+        self.assertEqual(workflow.count("ref: ${{ github.sha }}"), 2)
+        self.assertNotIn("ref: ${{ github.ref }}", workflow)
+
+        build_job = _yaml_job_block(workflow, "build")
+        config_step = _yaml_step_block(build_job, "Validate private registry configuration")
+        run_script = config_step.split("run: |", 1)[1]
+        self.assertIn("set -euo pipefail", run_script)
+        for variable in (
+            "MSA_SERVER_IMAGE_REPOSITORY", "MSA_EVALUATOR_IMAGE_REPOSITORY",
+            "MSA_REGISTRY_USERNAME", "MSA_INPUT_BUCKET_URI", "MSA_OUTPUT_BUCKET_URI",
+        ):
+            self.assertIn(f'[[ "${variable}" =~ ', run_script)
+        self.assertLess(build_job.index("Validate private registry configuration"), build_job.index("Check out source"))
+        self.assertLess(build_job.index("Check out source"), build_job.index("Authenticate to private Hugging Face registry"))
+
+        gates = _yaml_step_block(build_job, "Check workflow gates")
+        self.assertIn('if [[ "$BUILD_IMAGES" != "true" ]]; then', gates)
+        self.assertIn('if [[ "$PUBLISH_IMAGES" == "true" && "$PUBLISH_ENABLED" != "true" ]]; then', gates)
 
     def test_manual_publish_without_build_authorization_is_denied(self):
         workflow = (REPO / ".github/workflows/msa-baseline-a-images.yml").read_text(encoding="utf-8")
@@ -1075,7 +1220,7 @@ class ImageBuildPipelineTests(unittest.TestCase):
         for step_name in (
             "Authenticate to private Hugging Face registry",
             "Publish unique tags and capture immutable digests",
-            "Retain digest record in private workflow artifact",
+            "Retain digest-only workflow artifact",
         ):
             condition = _workflow_step_condition(workflow, "build", step_name)
             self.assertTrue(
@@ -1113,12 +1258,25 @@ class ImageBuildPipelineTests(unittest.TestCase):
 
     def test_hf_token_remains_confined_to_gated_publish_authentication(self):
         workflow = (REPO / ".github/workflows/msa-baseline-a-images.yml").read_text(encoding="utf-8")
-        self.assertEqual(workflow.count(_GITHUB_EXPRESSION_PREFIX + " secrets.HF_TOKEN }}"), 1)
+        self.assertEqual(workflow.count(_GITHUB_EXPRESSION_PREFIX + " secrets.HF_TOKEN }}"), 2)
         auth_step = _yaml_step_block(
             _yaml_job_block(workflow, "build"),
             "Authenticate to private Hugging Face registry",
         )
         self.assertIn(_GITHUB_EXPRESSION_PREFIX + " secrets.HF_TOKEN }}", auth_step)
+        evidence_upload_step = _yaml_step_block(
+            _yaml_job_block(workflow, "build"),
+            "Upload private evidence and create sanitized run link",
+        )
+        self.assertIn(_GITHUB_EXPRESSION_PREFIX + " secrets.HF_TOKEN }}", evidence_upload_step)
+        self.assertIn("MSA_OUTPUT_BUCKET_URI", evidence_upload_step)
+        self.assertIn('--evidence "$RUNNER_TEMP/image-build-evidence.json"', evidence_upload_step)
+        link_artifact = _yaml_step_block(
+            _yaml_job_block(workflow, "build"),
+            "Retain sanitized private-evidence locator",
+        )
+        self.assertIn("path: ${{ runner.temp }}/image-evidence-link.json", link_artifact)
+        self.assertNotIn("path: ${{ runner.temp }}/image-build-evidence.json", link_artifact)
         self.assertTrue(
             _evaluate_github_condition(
                 _if_expression(auth_step),
@@ -1130,7 +1288,8 @@ class ImageBuildPipelineTests(unittest.TestCase):
         )
         for step_name in (
             "Publish unique tags and capture immutable digests",
-            "Retain digest record in private workflow artifact",
+            "Retain digest-only workflow artifact",
+            "Upload private evidence and create sanitized run link",
         ):
             condition = _workflow_step_condition(workflow, "build", step_name)
             self.assertTrue(
@@ -2056,7 +2215,7 @@ class ImageBuildPipelineTests(unittest.TestCase):
         self.assertNotRegex(verify_job, r"(?m)^\s*docker\s+(?:build|pull|push|login)\b")
         self.assertNotIn("HF_TOKEN", verify_job)
         self.assertIn(
-            "if: ${{ github.event_name == 'workflow_dispatch' && !inputs.verify_base_images && (inputs.build_images || inputs.publish_images) }}",
+            "if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/msa/baseline-a-image-build-integration' && !inputs.verify_base_images && (inputs.build_images || inputs.publish_images) }}",
             workflow,
         )
         self.assertEqual(workflow.count("default: false"), 3)
@@ -2616,6 +2775,7 @@ class ImageBuildPipelineTests(unittest.TestCase):
         host = verify_base_manifests._CONFIG_BLOB_REDIRECT_HOST
         rejected = (
             ("unapproved host", "https://attacker.invalid/object?signature=private-query"),
+            ("unrecognized CloudFront host", "https://d3glxqk2uabbnd.cloudfront.net/object?signature=private-query"),
             ("cloudfront suffix lookalike", f"https://{host}.attacker.invalid/object?signature=private-query"),
             ("other cloudfront host", "https://other.cloudfront.net/object?signature=private-query"),
             ("http", f"http://{host}/object?signature=private-query"),
@@ -2644,6 +2804,24 @@ class ImageBuildPipelineTests(unittest.TestCase):
                 self.assertNotIn("private-fragment", diagnostics)
                 self.assertFalse(result["verification_path"].exists())
                 self.assertFalse(result["github_output"].exists())
+
+    def test_config_blob_redirect_allows_verified_cloudfront_host_without_credentials(self):
+        reference = verify_base_manifests.IMAGE_REFERENCES[0]
+        approved_host = "d2glxqk2uabbnd.cloudfront.net"
+        target_url = f"https://{approved_host}/opaque-config?signature=synthetic-signature"
+        fixture = _config_redirect_fixture(reference, target_url)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            result = _run_verifier_main(reference, fixture["open"], Path(temporary))
+            self.assertEqual(result["exit_code"], 0)
+            diagnostic = json.loads(result["diagnostic_path"].read_text(encoding="utf-8"))
+            image = diagnostic["images"][reference["name"]]
+
+        self.assertEqual(len(fixture["requests"]), 5)
+        self.assertEqual(fixture["requests"][3].get_header("Authorization"), "Bearer synthetic-token")
+        self.assertIsNone(fixture["requests"][4].get_header("Authorization"))
+        self.assertEqual(image["config_blob_redirect"]["outcome"], "approved_followed")
+        self.assertEqual(image["config_blob_redirect"]["destination_hostname"], approved_host)
 
     def test_direct_manifest_digest_lookup_redirect_remains_rejected(self):
         reference = verify_base_manifests.IMAGE_REFERENCES[0]

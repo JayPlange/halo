@@ -39,6 +39,9 @@ DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 MAX_METADATA_RESPONSE_BYTES = 1024 * 1024
 _READ_CHUNK_BYTES = 64 * 1024
 _CONFIG_BLOB_REDIRECT_HOST = "d5l0dvt14r5h8.cloudfront.net"
+_CONFIG_BLOB_REDIRECT_HOSTS = frozenset(
+    {_CONFIG_BLOB_REDIRECT_HOST, "d2glxqk2uabbnd.cloudfront.net"}
+)
 _USER_AGENT = "MSA-readonly-manifest-verifier/1.0"
 
 
@@ -144,12 +147,16 @@ DIAGNOSTIC_SCHEMA_VERSION = "msa.base-image-verification-diagnostics/1.0"
 _CONFIG_REDIRECT_OUTCOMES = {"not_encountered", "approved_followed", "rejected"}
 
 
-def _set_config_redirect_diagnostic(diagnostic: dict | None, outcome: str) -> None:
+def _set_config_redirect_diagnostic(
+    diagnostic: dict | None,
+    outcome: str,
+    destination_hostname: str | None = None,
+) -> None:
     if diagnostic is None:
         return
     diagnostic["outcome"] = outcome
     diagnostic["destination_hostname"] = (
-        _CONFIG_BLOB_REDIRECT_HOST if outcome == "approved_followed" else None
+        destination_hostname if outcome == "approved_followed" else None
     )
 
 
@@ -499,13 +506,17 @@ def _validated_config_blob_redirect(location_headers) -> str | None:
             return None
         if parsed.username is not None or parsed.password is not None:
             return None
-        if parsed.hostname is None or parsed.hostname.lower() != _CONFIG_BLOB_REDIRECT_HOST:
+        if (
+            parsed.hostname is None
+            or parsed.hostname.lower() not in _CONFIG_BLOB_REDIRECT_HOSTS
+        ):
             return None
         if parsed.port not in (None, 443):
             return None
         if parsed.netloc.lower() not in {
-            _CONFIG_BLOB_REDIRECT_HOST,
-            _CONFIG_BLOB_REDIRECT_HOST + ":443",
+            host_variant
+            for hostname in _CONFIG_BLOB_REDIRECT_HOSTS
+            for host_variant in (hostname, hostname + ":443")
         }:
             return None
         if not parsed.path.startswith("/") or not parsed.path or parsed.fragment:
@@ -584,6 +595,11 @@ def _open_config_blob_response(
             _set_config_redirect_diagnostic(
                 redirect_diagnostic,
                 "approved_followed" if target_url is not None else "rejected",
+                (
+                    urllib.parse.urlsplit(target_url).hostname.lower()
+                    if target_url is not None
+                    else None
+                ),
             )
         if target_url is None:
             raise RegistryRequestFailure(
@@ -604,6 +620,11 @@ def _open_config_blob_response(
         _set_config_redirect_diagnostic(
             redirect_diagnostic,
             "approved_followed" if target_url is not None else "rejected",
+            (
+                urllib.parse.urlsplit(target_url).hostname.lower()
+                if target_url is not None
+                else None
+            ),
         )
         if target_url is None:
             raise RegistryRequestFailure(
@@ -1056,7 +1077,11 @@ def _verification_diagnostic_document(
         outcome = redirect.get("outcome")
         if outcome not in _CONFIG_REDIRECT_OUTCOMES:
             outcome = "rejected"
-        hostname = _CONFIG_BLOB_REDIRECT_HOST if outcome == "approved_followed" else None
+        hostname = (
+            redirect.get("destination_hostname")
+            if outcome == "approved_followed"
+            else None
+        )
         result = result_by_name.get(name, {})
         images[name] = {
             "status": (
