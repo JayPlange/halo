@@ -1000,6 +1000,20 @@ class ImageBuildPipelineTests(unittest.TestCase):
         self.assertNotIn("records.jsonl", workflow)
         self.assertNotIn("safetensors", workflow)
 
+    def test_published_image_evidence_values_are_exported_to_later_step(self):
+        workflow = (REPO / ".github/workflows/msa-baseline-a-images.yml").read_text(encoding="utf-8")
+        build_job = _yaml_job_block(workflow, "build")
+        publish = _yaml_step_block(build_job, "Publish unique tags and capture immutable digests")
+        evidence = _yaml_step_block(build_job, "Generate image runtime and registry evidence")
+        for name in ("SERVER_DIGEST", "EVALUATOR_DIGEST", "SERVER_PUBLISH_TAG", "EVALUATOR_PUBLISH_TAG"):
+            self.assertIn(f'echo "{name}=${name}"', publish)
+        self.assertIn('} >> "$GITHUB_ENV"', publish)
+        self.assertIn("python3 -m projects.minimum_safe_action.image_build.image_evidence", evidence)
+        self.assertLess(
+            build_job.index("Publish unique tags and capture immutable digests"),
+            build_job.index("Generate image runtime and registry evidence"),
+        )
+
     def test_private_destinations_are_masked_and_not_retained_in_public_outputs(self):
         workflow = (REPO / ".github/workflows/msa-baseline-a-images.yml").read_text(encoding="utf-8")
         verify_job = _yaml_job_block(workflow, "verify-base-manifests")

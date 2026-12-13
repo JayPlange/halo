@@ -310,6 +310,12 @@ jobs:
           [[ "$SERVER_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
           [[ "$EVALUATOR_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
           {
+            echo "SERVER_DIGEST=$SERVER_DIGEST"
+            echo "EVALUATOR_DIGEST=$EVALUATOR_DIGEST"
+            echo "SERVER_PUBLISH_TAG=$SERVER_PUBLISH_TAG"
+            echo "EVALUATOR_PUBLISH_TAG=$EVALUATOR_PUBLISH_TAG"
+          } >> "$GITHUB_ENV"
+          {
             echo "SERVING_DIGEST=$SERVER_DIGEST"
             echo "EVALUATOR_DIGEST=$EVALUATOR_DIGEST"
           } > "$RUNNER_TEMP/image-digests.txt"
