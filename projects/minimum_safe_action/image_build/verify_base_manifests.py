@@ -10,9 +10,11 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.parse
 import urllib.request
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 ACCEPT = ", ".join(
@@ -43,6 +45,9 @@ _CONFIG_BLOB_REDIRECT_HOSTS = frozenset(
     {_CONFIG_BLOB_REDIRECT_HOST, "d2glxqk2uabbnd.cloudfront.net"}
 )
 _USER_AGENT = "MSA-readonly-manifest-verifier/1.0"
+HTTP_429_MAX_ATTEMPTS = 4  # Four total requests, including the initial attempt.
+HTTP_429_MAX_DELAY_SECONDS = 5
+HTTP_429_RETRY_WINDOW_SECONDS = 30
 
 
 class _RejectRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -54,8 +59,56 @@ _NO_REDIRECT_OPENER = urllib.request.build_opener(_RejectRedirectHandler())
 
 
 def _open_response(request, *, timeout: int):
-    """Open one request with the fixed no-redirect transport."""
-    return _NO_REDIRECT_OPENER.open(request, timeout=timeout)
+    """Open a request, retrying only HTTP 429 within a bounded retry budget.
+
+    A valid Retry-After delay above the per-delay cap is not shortened: the
+    429 is returned to the caller instead. The total retry window is 30s,
+    there are at most four attempts, and fallback delays are 1s, 2s, then 4s.
+    """
+    deadline = time.monotonic() + HTTP_429_RETRY_WINDOW_SECONDS
+    last_429 = None
+    for attempt in range(1, HTTP_429_MAX_ATTEMPTS + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if last_429 is not None:
+                raise last_429
+            raise TimeoutError("registry retry window expired")
+        try:
+            return _NO_REDIRECT_OPENER.open(request, timeout=min(timeout, remaining))
+        except urllib.error.HTTPError as error:
+            if error.code != 429 or attempt == HTTP_429_MAX_ATTEMPTS:
+                raise
+            last_429 = error
+            retry_after = _retry_after_seconds(error.headers)
+            if retry_after is None:
+                delay = min(2 ** (attempt - 1), HTTP_429_MAX_DELAY_SECONDS)
+            elif retry_after > HTTP_429_MAX_DELAY_SECONDS:
+                # Do not retry sooner than a valid server-provided delay.
+                raise
+            else:
+                delay = retry_after
+            remaining = deadline - time.monotonic()
+            if remaining <= delay:
+                raise
+            error.close()
+            time.sleep(delay)
+
+
+def _retry_after_seconds(headers) -> float | None:
+    """Parse one Retry-After value as delta-seconds or an HTTP-date."""
+    values = _header_values(headers, "Retry-After") if headers is not None else []
+    if len(values) != 1 or not isinstance(values[0], str):
+        return None
+    value = values[0].strip()
+    if re.fullmatch(r"[0-9]+", value):
+        return float(int(value))
+    try:
+        retry_at = parsedate_to_datetime(value)
+        if retry_at.tzinfo is None:
+            return None
+        return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 IMAGE_REFERENCES = (

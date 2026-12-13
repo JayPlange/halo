@@ -12,6 +12,8 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -2526,6 +2528,198 @@ class ImageBuildPipelineTests(unittest.TestCase):
         )
         self.assertIsNone(redirect_request)
         self.assertEqual(contacted, [])
+
+    def test_http_429_retries_once_then_succeeds(self):
+        error_body = io.BytesIO(b"throttled")
+        error = HTTPError(
+            "https://public.ecr.aws/manifest",
+            429,
+            "Too Many Requests",
+            {"Retry-After": "0"},
+            error_body,
+        )
+        response = _FakeResponse(b"ok")
+        calls = []
+
+        def fake_open(request, timeout):
+            calls.append(timeout)
+            if len(calls) == 1:
+                raise error
+            return response
+
+        with (
+            patch.object(verify_base_manifests._NO_REDIRECT_OPENER, "open", side_effect=fake_open),
+            patch.object(verify_base_manifests.time, "sleep") as sleep,
+        ):
+            self.assertIs(verify_base_manifests._open_response(object(), timeout=20), response)
+
+        self.assertEqual(len(calls), 2)
+        sleep.assert_called_once_with(0.0)
+        self.assertTrue(error_body.closed)
+
+    def test_http_429_respects_delta_seconds_retry_after(self):
+        response = _FakeResponse(b"ok")
+        calls = 0
+
+        def fake_open(request, timeout):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise HTTPError(
+                    "https://public.ecr.aws/manifest",
+                    429,
+                    "Too Many Requests",
+                    {"Retry-After": "3"},
+                    io.BytesIO(b"throttled"),
+                )
+            return response
+
+        with (
+            patch.object(verify_base_manifests._NO_REDIRECT_OPENER, "open", side_effect=fake_open),
+            patch.object(verify_base_manifests.time, "sleep") as sleep,
+        ):
+            self.assertIs(verify_base_manifests._open_response(object(), timeout=20), response)
+        self.assertEqual(calls, 2)
+        sleep.assert_called_once_with(3.0)
+
+    def test_http_429_respects_http_date_retry_after(self):
+        response = _FakeResponse(b"ok")
+        calls = 0
+        retry_after = format_datetime(datetime.now(UTC) + timedelta(seconds=4), usegmt=True)
+
+        def fake_open(request, timeout):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise HTTPError(
+                    "https://public.ecr.aws/manifest",
+                    429,
+                    "Too Many Requests",
+                    {"Retry-After": retry_after},
+                    io.BytesIO(b"throttled"),
+                )
+            return response
+
+        with (
+            patch.object(verify_base_manifests._NO_REDIRECT_OPENER, "open", side_effect=fake_open),
+            patch.object(verify_base_manifests.time, "sleep") as sleep,
+        ):
+            self.assertIs(verify_base_manifests._open_response(object(), timeout=20), response)
+        self.assertEqual(calls, 2)
+        delay = sleep.call_args.args[0]
+        self.assertGreater(delay, 0)
+        self.assertLessEqual(delay, 4)
+
+    def test_http_429_missing_or_invalid_retry_after_uses_capped_backoff(self):
+        for retry_after in (None, "not-an-http-date"):
+            with self.subTest(retry_after=retry_after):
+                response = _FakeResponse(b"ok")
+                calls = 0
+
+                def fake_open(request, timeout):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 1:
+                        headers = {} if retry_after is None else {"Retry-After": retry_after}
+                        raise HTTPError(
+                            "https://public.ecr.aws/manifest",
+                            429,
+                            "Too Many Requests",
+                            headers,
+                            io.BytesIO(b"throttled"),
+                        )
+                    return response
+
+                with (
+                    patch.object(verify_base_manifests._NO_REDIRECT_OPENER, "open", side_effect=fake_open),
+                    patch.object(verify_base_manifests.time, "sleep") as sleep,
+                ):
+                    self.assertIs(verify_base_manifests._open_response(object(), timeout=20), response)
+                self.assertEqual(calls, 2)
+                sleep.assert_called_once_with(1)
+
+    def test_http_429_retry_exhaustion_fails_closed(self):
+        errors = [
+            HTTPError(
+                "https://public.ecr.aws/manifest",
+                429,
+                "Too Many Requests",
+                {"Retry-After": "0"},
+                io.BytesIO(b"throttled"),
+            )
+            for _ in range(verify_base_manifests.HTTP_429_MAX_ATTEMPTS)
+        ]
+        calls = 0
+
+        def always_throttled(request, timeout):
+            nonlocal calls
+            error = errors[calls]
+            calls += 1
+            raise error
+
+        with (
+            patch.object(verify_base_manifests._NO_REDIRECT_OPENER, "open", side_effect=always_throttled),
+            patch.object(verify_base_manifests.time, "sleep") as sleep,
+            self.assertRaises(HTTPError) as raised,
+        ):
+            verify_base_manifests._open_response(object(), timeout=20)
+
+        self.assertEqual(raised.exception.code, 429)
+        self.assertEqual(calls, verify_base_manifests.HTTP_429_MAX_ATTEMPTS)
+        self.assertEqual(sleep.call_count, verify_base_manifests.HTTP_429_MAX_ATTEMPTS - 1)
+        self.assertTrue(all(error.fp.closed for error in errors[:-1]))
+
+    def test_http_429_does_not_retry_before_a_retry_after_above_the_delay_cap(self):
+        error = HTTPError(
+            "https://public.ecr.aws/manifest",
+            429,
+            "Too Many Requests",
+            {"Retry-After": "6"},
+            io.BytesIO(b"throttled"),
+        )
+        with (
+            patch.object(verify_base_manifests._NO_REDIRECT_OPENER, "open", side_effect=error) as opener,
+            patch.object(verify_base_manifests.time, "sleep") as sleep,
+            self.assertRaises(HTTPError),
+        ):
+            verify_base_manifests._open_response(object(), timeout=20)
+        opener.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_http_429_retry_window_expiry_fails_without_another_attempt(self):
+        error = HTTPError(
+            "https://public.ecr.aws/manifest",
+            429,
+            "Too Many Requests",
+            {"Retry-After": "0"},
+            io.BytesIO(b"throttled"),
+        )
+        with (
+            patch.object(verify_base_manifests.time, "monotonic", side_effect=(0, 0, 30)),
+            patch.object(verify_base_manifests._NO_REDIRECT_OPENER, "open", side_effect=error) as opener,
+            patch.object(verify_base_manifests.time, "sleep") as sleep,
+            self.assertRaises(HTTPError),
+        ):
+            verify_base_manifests._open_response(object(), timeout=20)
+        opener.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_non_429_http_errors_are_not_retried(self):
+        error = HTTPError(
+            "https://public.ecr.aws/manifest",
+            503,
+            "Service Unavailable",
+            {"Retry-After": "0"},
+            io.BytesIO(b"unavailable"),
+        )
+        with (
+            patch.object(verify_base_manifests._NO_REDIRECT_OPENER, "open", side_effect=error) as opener,
+            patch.object(verify_base_manifests.time, "sleep") as sleep,
+            self.assertRaises(HTTPError),
+        ):
+            verify_base_manifests._open_response(object(), timeout=20)
+        opener.assert_called_once()
+        sleep.assert_not_called()
 
     def test_http_errors_and_timeouts_fail_closed(self):
         def http_error(request, timeout):
