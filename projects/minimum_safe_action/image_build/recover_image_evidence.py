@@ -44,6 +44,7 @@ _RECOVERY_ONLY_FILES = {
     "projects/minimum_safe_action/image_build/recover_image_evidence.py",
     "projects/minimum_safe_action/tests/test_image_evidence_handoff.py",
     "projects/minimum_safe_action/tests/test_image_build_pipeline.py",
+    "projects/minimum_safe_action/tests/test_image_evidence_recovery.py",
 }
 
 
