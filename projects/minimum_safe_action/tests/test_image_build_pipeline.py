@@ -279,6 +279,7 @@ def _evaluate_github_condition(expression, *, event_name, ref, inputs, publish_e
         ("inputs.verify_base_images", "input_verify"),
         ("inputs.build_images", "input_build"),
         ("inputs.publish_images", "input_publish"),
+        ("inputs.recover_existing_images", "input_recover"),
         ("vars.MSA_IMAGE_PUBLISH_ENABLED", "publish_enabled"),
     ):
         expression = expression.replace(source, target)
@@ -291,6 +292,7 @@ def _evaluate_github_condition(expression, *, event_name, ref, inputs, publish_e
         "input_verify": inputs.get("verify_base_images", False),
         "input_build": inputs.get("build_images", False),
         "input_publish": inputs.get("publish_images", False),
+        "input_recover": inputs.get("recover_existing_images", False),
         "publish_enabled": "true" if publish_enabled else "false",
     }
 
@@ -973,7 +975,7 @@ class ImageBuildPipelineTests(unittest.TestCase):
     def test_workflow_is_manual_gated_and_secret_is_auth_only(self):
         workflow = (REPO / ".github/workflows/msa-baseline-a-images.yml").read_text(encoding="utf-8")
         self.assertIn("workflow_dispatch:", workflow)
-        self.assertEqual(workflow.count("default: false"), 3)
+        self.assertEqual(workflow.count("default: false"), 4)
         self.assertIn("MSA_IMAGE_PUBLISH_ENABLED", workflow)
         self.assertIn("msa-baseline-a-publish", workflow)
         self.assertIn("vars.MSA_SERVER_IMAGE_REPOSITORY", workflow)
@@ -1214,7 +1216,7 @@ class ImageBuildPipelineTests(unittest.TestCase):
 
     def test_checkout_uses_exact_event_commit_and_configuration_fails_closed(self):
         workflow = (REPO / ".github/workflows/msa-baseline-a-images.yml").read_text(encoding="utf-8")
-        self.assertEqual(workflow.count("ref: ${{ github.sha }}"), 2)
+        self.assertEqual(workflow.count("ref: ${{ github.sha }}"), 3)
         self.assertNotIn("ref: ${{ github.ref }}", workflow)
 
         build_job = _yaml_job_block(workflow, "build")
@@ -1294,7 +1296,7 @@ class ImageBuildPipelineTests(unittest.TestCase):
 
     def test_hf_token_remains_confined_to_gated_publish_authentication(self):
         workflow = (REPO / ".github/workflows/msa-baseline-a-images.yml").read_text(encoding="utf-8")
-        self.assertEqual(workflow.count(_GITHUB_EXPRESSION_PREFIX + " secrets.HF_TOKEN }}"), 2)
+        self.assertEqual(workflow.count(_GITHUB_EXPRESSION_PREFIX + " secrets.HF_TOKEN }}"), 4)
         auth_step = _yaml_step_block(
             _yaml_job_block(workflow, "build"),
             "Authenticate to private Hugging Face registry",
@@ -2247,14 +2249,14 @@ class ImageBuildPipelineTests(unittest.TestCase):
         self.assertIn("runs-on: ubuntu-latest", workflow)
         self.assertIn("verify_base_images }}", workflow)
         self.assertIn("verify_base_manifests.py", workflow)
-        verify_job = workflow.split("  verify-base-manifests:", 1)[1].split("  build:", 1)[0]
+        verify_job = workflow.split("  verify-base-manifests:", 1)[1].split("  recover-existing-images:", 1)[0]
         self.assertNotRegex(verify_job, r"(?m)^\s*docker\s+(?:build|pull|push|login)\b")
         self.assertNotIn("HF_TOKEN", verify_job)
         self.assertIn(
             "if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/msa/baseline-a-image-build-integration' && !inputs.verify_base_images && (inputs.build_images || inputs.publish_images) }}",
             workflow,
         )
-        self.assertEqual(workflow.count("default: false"), 3)
+        self.assertEqual(workflow.count("default: false"), 4)
         verify_job = _yaml_job_block(workflow, "verify-base-manifests")
         artifact_step = _yaml_step_block(verify_job, "Retain base-image verification evidence")
         self.assertIn("if: ${{ always() }}", artifact_step)

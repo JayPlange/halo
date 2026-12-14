@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import traceback
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from copy import deepcopy
@@ -29,6 +30,8 @@ _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 _COMMIT = re.compile(r"[0-9a-f]{40}\Z")
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 _RUN_ID = re.compile(r"[1-9][0-9]*\Z")
+_BEARER = re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+")
+_HF_TOKEN = re.compile(r"\bhf_[A-Za-z0-9]{8,}\b")
 
 
 class ImageEvidenceError(ValueError):
@@ -653,11 +656,32 @@ def main(argv: list[str] | None = None) -> int:
             output_path=args.output,
             output_bucket_uri=args.output_bucket_uri,
         )
-    except (ImageEvidenceError, OSError, ValueError):
+    except Exception as exc:
         print("Baseline A image evidence generation failed.", file=sys.stderr)
+        print(format_safe_exception(exc), file=sys.stderr)
         return 1
     print("Baseline A image evidence generated after runtime checks.")
     return 0
+
+
+def format_safe_exception(exc: BaseException, environment: dict[str, str] | None = None) -> str:
+    """Render diagnostic traceback without locals and redact credential material."""
+    env = os.environ if environment is None else environment
+    rendered = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    secrets = sorted(
+        {
+            value for key, value in env.items()
+            if any(part in key.upper() for part in ("TOKEN", "PASSWORD", "SECRET", "CREDENTIAL"))
+            and isinstance(value, str) and len(value) >= 4
+        },
+        key=len,
+        reverse=True,
+    )
+    for secret in secrets:
+        rendered = rendered.replace(secret, "[REDACTED]")
+    rendered = _BEARER.sub(r"\1[REDACTED]", rendered)
+    rendered = _HF_TOKEN.sub("[REDACTED_HF_TOKEN]", rendered)
+    return rendered.rstrip()
 
 
 if __name__ == "__main__":

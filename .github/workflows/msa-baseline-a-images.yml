@@ -21,9 +21,15 @@ on:
         type: boolean
         required: true
         default: false
+      recover_existing_images:
+        description: Re-verify existing published images and recover evidence only; no build, smoke test, or publication
+        type: boolean
+        required: true
+        default: false
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: msa-baseline-a-image-build
@@ -31,14 +37,14 @@ concurrency:
 
 jobs:
   verify-base-manifests:
-    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/msa/baseline-a-image-build-integration') || (github.event_name == 'workflow_dispatch' && (inputs.verify_base_images || inputs.build_images || inputs.publish_images)) }}
+    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/msa/baseline-a-image-build-integration') || (github.event_name == 'workflow_dispatch' && (inputs.verify_base_images || inputs.build_images || inputs.publish_images || inputs.recover_existing_images)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
       verification_json_b64: ${{ steps.resolve.outputs.verification_json_b64 }}
     steps:
       - name: Validate configured publication destinations before remote verification
-        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.build_images || inputs.publish_images) }}
+        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.build_images || inputs.publish_images || inputs.recover_existing_images) }}
         shell: bash
         env:
           MSA_SERVER_IMAGE_REPOSITORY: ${{ vars.MSA_SERVER_IMAGE_REPOSITORY }}
@@ -79,6 +85,7 @@ jobs:
           VERIFY_BASE_IMAGES: ${{ inputs.verify_base_images }}
           BUILD_IMAGES: ${{ inputs.build_images }}
           PUBLISH_IMAGES: ${{ inputs.publish_images }}
+          RECOVER_EXISTING_IMAGES: ${{ inputs.recover_existing_images }}
           EXPECTED_PUSH_REF: refs/heads/msa/baseline-a-image-build-integration
         run: |
           set -euo pipefail
@@ -92,7 +99,11 @@ jobs:
               echo "Verification-only mode cannot be combined with build or publish." >&2
               exit 1
             fi
-            if [[ "$VERIFY_BASE_IMAGES" != "true" && "$BUILD_IMAGES" != "true" && "$PUBLISH_IMAGES" != "true" ]]; then
+            if [[ "$RECOVER_EXISTING_IMAGES" == "true" && ( "$VERIFY_BASE_IMAGES" == "true" || "$BUILD_IMAGES" == "true" || "$PUBLISH_IMAGES" == "true" ) ]]; then
+              echo "Evidence-only recovery cannot be combined with verification, build, or publish modes." >&2
+              exit 1
+            fi
+            if [[ "$VERIFY_BASE_IMAGES" != "true" && "$BUILD_IMAGES" != "true" && "$PUBLISH_IMAGES" != "true" && "$RECOVER_EXISTING_IMAGES" != "true" ]]; then
               echo "Select verification, build, or publish explicitly." >&2
               exit 1
             fi
@@ -102,6 +113,10 @@ jobs:
             fi
           else
             echo "Unsupported event for base-image verification." >&2
+            exit 1
+          fi
+          if [[ "$EVENT_NAME" == "push" && "$RECOVER_EXISTING_IMAGES" == "true" ]]; then
+            echo "Evidence-only recovery is manual-dispatch only." >&2
             exit 1
           fi
       - name: Resolve public OCI index and linux/amd64 manifests
@@ -128,6 +143,114 @@ jobs:
             ${{ runner.temp }}/msa-base-image-verification-diagnostics.json
           if-no-files-found: ignore
           retention-days: 7
+
+  recover-existing-images:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/msa/baseline-a-image-build-integration' && inputs.recover_existing_images && !inputs.verify_base_images && !inputs.build_images && !inputs.publish_images }}
+    needs: verify-base-manifests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: msa-baseline-a-publish
+    permissions:
+      contents: read
+      actions: read
+    env:
+      MSA_BASE_VERIFICATION_B64: ${{ needs.verify-base-manifests.outputs.verification_json_b64 }}
+      MSA_SERVER_IMAGE_REPOSITORY: ${{ vars.MSA_SERVER_IMAGE_REPOSITORY }}
+      MSA_EVALUATOR_IMAGE_REPOSITORY: ${{ vars.MSA_EVALUATOR_IMAGE_REPOSITORY }}
+      MSA_REGISTRY_USERNAME: ${{ vars.MSA_REGISTRY_USERNAME }}
+      MSA_INPUT_BUCKET_URI: ${{ vars.MSA_INPUT_BUCKET_URI }}
+      MSA_OUTPUT_BUCKET_URI: ${{ vars.MSA_OUTPUT_BUCKET_URI }}
+    steps:
+      - name: Validate recovery configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          for private_value in "$MSA_SERVER_IMAGE_REPOSITORY" "$MSA_EVALUATOR_IMAGE_REPOSITORY" "$MSA_REGISTRY_USERNAME" "$MSA_INPUT_BUCKET_URI" "$MSA_OUTPUT_BUCKET_URI"; do
+            if [[ -n "$private_value" ]]; then printf '::add-mask::%s\n' "$private_value"; fi
+          done
+          [[ "$MSA_SERVER_IMAGE_REPOSITORY" =~ ^cr\.hf\.co/[A-Za-z0-9][A-Za-z0-9_-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$ ]]
+          [[ "$MSA_EVALUATOR_IMAGE_REPOSITORY" =~ ^cr\.hf\.co/[A-Za-z0-9][A-Za-z0-9_-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$ ]]
+          [[ "$MSA_REGISTRY_USERNAME" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$ ]]
+          [[ "$MSA_INPUT_BUCKET_URI" =~ ^hf://buckets/[A-Za-z0-9][A-Za-z0-9_-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$ ]]
+          [[ "$MSA_OUTPUT_BUCKET_URI" =~ ^hf://buckets/[A-Za-z0-9][A-Za-z0-9_-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$ ]]
+          [[ "${MSA_INPUT_BUCKET_URI,,}" != "${MSA_OUTPUT_BUCKET_URI,,}" ]]
+          [[ "${MSA_SERVER_IMAGE_REPOSITORY#cr.hf.co/}" == "$MSA_REGISTRY_USERNAME/"* ]]
+          [[ "${MSA_EVALUATOR_IMAGE_REPOSITORY#cr.hf.co/}" == "$MSA_REGISTRY_USERNAME/"* ]]
+
+      - name: Check out exact recovery workflow source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install locked private-bucket evidence client
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -c 'import os; from pathlib import Path; from projects.minimum_safe_action.image_build.prepare_contexts import render_requirements; Path(os.environ["RUNNER_TEMP"], "msa-hf-bucket-requirements.txt").write_text(render_requirements(Path("uv.lock"), roots=("huggingface-hub",)), encoding="utf-8")'
+          python3 -m pip install --disable-pip-version-check --no-input --require-hashes --only-binary=:all: -r "$RUNNER_TEMP/msa-hf-bucket-requirements.txt"
+          python3 -c 'import huggingface_hub; assert huggingface_hub.__version__ == "1.33.0"'
+
+      - name: Prepare unchanged image contexts and current base evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -c 'import base64, os, pathlib; data = base64.b64decode(os.environ["MSA_BASE_VERIFICATION_B64"], altchars=b"-_", validate=True); pathlib.Path(os.environ["RUNNER_TEMP"], "msa-base-image-verification.json").write_bytes(data)'
+          python3 projects/minimum_safe_action/image_build/prepare_contexts.py \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --output-root "$RUNNER_TEMP/msa-image-contexts" \
+            --verification-report "$RUNNER_TEMP/msa-base-image-verification.json" \
+            --expected-run-id "$GITHUB_RUN_ID" \
+            --expected-run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --github-output "$RUNNER_TEMP/recovery-context-outputs.txt"
+
+      - name: Authenticate for read-only immutable registry verification
+        shell: bash
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$HF_TOKEN"
+          printf '%s' "$HF_TOKEN" | docker login cr.hf.co --username "$MSA_REGISTRY_USERNAME" --password-stdin
+
+      - name: Verify original run and recover evidence without builds
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -m projects.minimum_safe_action.image_build.recover_image_evidence \
+            --origin-run-id 49175172656 \
+            --base-verification "$RUNNER_TEMP/msa-base-image-verification.json" \
+            --contexts "$RUNNER_TEMP/msa-image-contexts" \
+            --output "$RUNNER_TEMP/image-build-evidence.json" \
+            --output-bucket-uri "$MSA_OUTPUT_BUCKET_URI"
+
+      - name: Upload private evidence and create sanitized run link
+        shell: bash
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          MSA_OUTPUT_BUCKET_URI: ${{ vars.MSA_OUTPUT_BUCKET_URI }}
+        run: |
+          set -euo pipefail
+          python3 -m projects.minimum_safe_action.image_build.publish_image_evidence \
+            --evidence "$RUNNER_TEMP/image-build-evidence.json" \
+            --link-output "$RUNNER_TEMP/image-evidence-link.json"
+
+      - name: Retain sanitized private-evidence locator
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: msa-baseline-a-image-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/image-evidence-link.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Log out from registry
+        if: ${{ always() }}
+        shell: bash
+        run: docker logout cr.hf.co || true
 
   build:
     if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/msa/baseline-a-image-build-integration' && !inputs.verify_base_images && (inputs.build_images || inputs.publish_images) }}
