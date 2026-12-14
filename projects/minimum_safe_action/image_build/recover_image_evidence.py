@@ -294,12 +294,23 @@ def write_recovered_evidence(
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ImageEvidenceError(f"{role} recovery context evidence is unavailable") from exc
         hashes = context.get("files_sha256")
-        base_ref, base_digest = base.get("build_reference"), base.get("platform_manifest", {}).get("digest")
-        if (context.get("base_image") != base_ref or not isinstance(hashes, dict) or not hashes
-                or not _SHA256.fullmatch(base_digest or "") or not base_ref.endswith("@" + base_digest)
+        build_ref = base.get("build_reference")
+        canonical_base = base.get("canonical_reference")
+        base_digest = base.get("platform_manifest", {}).get("digest")
+        expected_canonical = (
+            "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0"
+            if role == "serving" else "docker.io/library/python:3.12-slim"
+        )
+        if (context.get("base_image") != build_ref or canonical_base != expected_canonical
+                or not isinstance(hashes, dict) or not hashes
+                or not _SHA256.fullmatch(base_digest or "") or not isinstance(build_ref, str)
+                or not build_ref.endswith("@" + base_digest)
                 or any(not isinstance(key, str) or not isinstance(value, str) or not _HEX64.fullmatch(value)
                        for key, value in hashes.items())):
             raise ImageEvidenceError(f"{role} recovery context or base digest evidence is malformed")
+        # The build uses the verifier's configured alias; the controller contract
+        # stores the equivalent canonical registry name, bound to the same digest.
+        base_ref = f"{canonical_base}@{base_digest}"
         origin_steps = origin["steps"]
         if role == "serving":
             smoke = [

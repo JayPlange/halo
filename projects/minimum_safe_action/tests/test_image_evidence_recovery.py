@@ -31,9 +31,11 @@ def _base_report(run_id=RUN_ID):
         "images": {
             "HALO serving": {"status": "VERIFIED",
                 "build_reference": "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0@sha256:" + "c" * 64,
+                "canonical_reference": "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0",
                 "platform_manifest": {"digest": "sha256:" + "c" * 64}},
             "Python evaluator": {"status": "VERIFIED",
-                "build_reference": "docker.io/library/python:3.12-slim@sha256:" + "d" * 64,
+                "build_reference": "python:3.12-slim@sha256:" + "d" * 64,
+                "canonical_reference": "docker.io/library/python:3.12-slim",
                 "platform_manifest": {"digest": "sha256:" + "d" * 64}},
         },
     }
@@ -103,6 +105,7 @@ class RecoveryEvidenceTests(unittest.TestCase):
                 output_bucket_uri=OUTPUT_BUCKET, run_metadata=metadata)
             self.assertEqual(validated["images"]["serving"]["image_digest"], recovery.SERVER_DIGEST)
             self.assertEqual(validated["images"]["evaluator"]["image_digest"], recovery.EVALUATOR_DIGEST)
+            self.assertTrue(validated["images"]["evaluator"]["base_reference"].startswith("docker.io/library/python:3.12-slim@"))
             self.assertEqual(document["recovery_provenance"]["origin_run_id"], recovery.ORIGIN_RUN_ID)
 
     def test_recovery_rejects_wrong_original_run_before_any_remote_call(self):
