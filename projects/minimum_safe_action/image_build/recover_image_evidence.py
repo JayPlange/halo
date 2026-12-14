@@ -217,8 +217,12 @@ def _assert_context_source_unchanged(*, current_commit: str, run: Any) -> None:
     changed = _command([
         "git", "diff", "--name-only", f"{ORIGIN_COMMIT}..{current_commit}",
     ], run=run).stdout.splitlines()
-    if not changed or set(changed) - _RECOVERY_ONLY_FILES:
-        raise ImageEvidenceError("recovery commit changes files outside the evidence-only handoff path")
+    if not changed:
+        raise ImageEvidenceError("recovery commit has no auditable source-change list")
+    unexpected = sorted(set(changed) - _RECOVERY_ONLY_FILES)
+    if unexpected:
+        safe_paths = ", ".join(unexpected)
+        raise ImageEvidenceError(f"recovery commit changes non-recovery paths: {safe_paths}")
 
 
 def write_recovered_evidence(

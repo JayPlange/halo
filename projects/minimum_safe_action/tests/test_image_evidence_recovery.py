@@ -131,7 +131,7 @@ class RecoveryEvidenceTests(unittest.TestCase):
             calls += 1
             output = COMMIT if args == ["git", "rev-parse", "HEAD"] else "projects/minimum_safe_action/evaluation_harness.py\n"
             return type("Result", (), {"returncode": 0, "stdout": output})()
-        with self.assertRaisesRegex(ImageEvidenceError, "outside the evidence-only"):
+        with self.assertRaisesRegex(ImageEvidenceError, "non-recovery paths"):
             recovery._assert_context_source_unchanged(current_commit=COMMIT, run=changed)
         self.assertEqual(calls, 2)
 
